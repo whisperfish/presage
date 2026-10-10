@@ -11,7 +11,7 @@ use std::fmt;
 pub use self::confirmation::Confirmation;
 pub use self::linking::Linking;
 pub use self::registered::{
-    Registered, RegistrationData, RegistrationType, LONG_TEXT_CONTENT_TYPE,
+    GroupEdit, Registered, RegistrationData, RegistrationType, LONG_TEXT_CONTENT_TYPE,
 };
 pub use self::registration::{Registration, RegistrationOptions};
 
