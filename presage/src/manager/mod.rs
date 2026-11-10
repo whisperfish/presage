@@ -12,7 +12,7 @@ use std::fmt;
 
 pub use self::account_keys::AccountKeys;
 pub use self::confirmation::Confirmation;
-pub use self::keep::keep_profile_key;
+pub use self::keep::{keep, keep_profile_key, Kept};
 pub use self::linking::Linking;
 pub use self::registered::{
     Registered, RegistrationData, RegistrationType, Services, LONG_TEXT_CONTENT_TYPE,
