@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["RegistrationType"],"struct":["Confirmation","Linking","Manager","Registered","Registration","RegistrationData","RegistrationOptions"]};
+window.SIDEBAR_ITEMS = {"constant":["LONG_TEXT_CONTENT_TYPE"],"enum":["RegistrationType"],"struct":["Confirmation","Linking","Manager","Registered","Registration","RegistrationData","RegistrationOptions"]};

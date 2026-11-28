@@ -59,47 +59,49 @@
 <a href=#59 id=59 data-nosnippet>59</a>    </span>ParseContactError(<span class="attr">#[from] </span>ParseContactError),
 <a href=#60 id=60 data-nosnippet>60</a>    <span class="attr">#[error(<span class="string">"failed to decrypt attachment: {0}"</span>)]
 <a href=#61 id=61 data-nosnippet>61</a>    </span>AttachmentCipherError(<span class="attr">#[from] </span>libsignal_service::attachment_cipher::AttachmentCipherError),
-<a href=#62 id=62 data-nosnippet>62</a>    <span class="attr">#[error(<span class="string">"unknown group"</span>)]
-<a href=#63 id=63 data-nosnippet>63</a>    </span>UnknownGroup,
-<a href=#64 id=64 data-nosnippet>64</a>    <span class="attr">#[error(<span class="string">"unknown recipient"</span>)]
-<a href=#65 id=65 data-nosnippet>65</a>    </span>UnknownRecipient,
-<a href=#66 id=66 data-nosnippet>66</a>    <span class="attr">#[error(<span class="string">"timeout: {0}"</span>)]
-<a href=#67 id=67 data-nosnippet>67</a>    </span>Timeout(<span class="attr">#[from] </span>tokio::time::error::Elapsed),
-<a href=#68 id=68 data-nosnippet>68</a>    <span class="attr">#[error(<span class="string">"store error: {0}"</span>)]
-<a href=#69 id=69 data-nosnippet>69</a>    </span>Store(S),
-<a href=#70 id=70 data-nosnippet>70</a>    <span class="attr">#[error(<span class="string">"push challenge required (not implemented)"</span>)]
-<a href=#71 id=71 data-nosnippet>71</a>    </span>PushChallengeRequired,
-<a href=#72 id=72 data-nosnippet>72</a>    <span class="attr">#[error(<span class="string">"Not allowed to request verification code, reason unknown: {0:?}"</span>)]
-<a href=#73 id=73 data-nosnippet>73</a>    </span>RequestingCodeForbidden(RegistrationSessionMetadataResponse),
-<a href=#74 id=74 data-nosnippet>74</a>    <span class="attr">#[error(<span class="string">"attachment sha256 checksum did not match"</span>)]
-<a href=#75 id=75 data-nosnippet>75</a>    </span>UnexpectedAttachmentChecksum,
-<a href=#76 id=76 data-nosnippet>76</a>    <span class="attr">#[error(<span class="string">"Unverified registration session (i.e. wrong verification code)"</span>)]
-<a href=#77 id=77 data-nosnippet>77</a>    </span>UnverifiedRegistrationSession,
-<a href=#78 id=78 data-nosnippet>78</a>    <span class="attr">#[error(<span class="string">"profile cipher error"</span>)]
-<a href=#79 id=79 data-nosnippet>79</a>    </span>ProfileCipherError(<span class="attr">#[from] </span>libsignal_service::profile_cipher::ProfileCipherError),
-<a href=#80 id=80 data-nosnippet>80</a>    <span class="attr">#[error(<span class="string">"An operation was requested that requires the registration to be primary, but it was only secondary"</span>)]
-<a href=#81 id=81 data-nosnippet>81</a>    </span>NotPrimaryDevice,
-<a href=#82 id=82 data-nosnippet>82</a>    <span class="attr">#[error(<span class="string">"An operation was requested that requires the registration to be secondary, but it was primary"</span>)]
-<a href=#83 id=83 data-nosnippet>83</a>    </span>NotSecondaryDevice,
-<a href=#84 id=84 data-nosnippet>84</a>    <span class="attr">#[error(<span class="string">"Failed to get initial messages after uploading pre-keys"</span>)]
-<a href=#85 id=85 data-nosnippet>85</a>    </span>UpdatePreKeyFailure,
-<a href=#86 id=86 data-nosnippet>86</a>    <span class="attr">#[error(<span class="string">"invalid device ID (out of bounds)"</span>)]
-<a href=#87 id=87 data-nosnippet>87</a>    </span>InvalidDeviceId,
-<a href=#88 id=88 data-nosnippet>88</a>    <span class="attr">#[error(<span class="string">"invalid Signal username: {0}"</span>)]
-<a href=#89 id=89 data-nosnippet>89</a>    </span>InvalidUsername(<span class="attr">#[from] </span>UsernameError),
-<a href=#90 id=90 data-nosnippet>90</a>    <span class="attr">#[error(<span class="string">"link preview error: {0}"</span>)]
-<a href=#91 id=91 data-nosnippet>91</a>    </span>LinkPreview(<span class="attr">#[from] </span><span class="kw">crate</span>::model::previews::Error),
-<a href=#92 id=92 data-nosnippet>92</a>}
-<a href=#93 id=93 data-nosnippet>93</a>
-<a href=#94 id=94 data-nosnippet>94</a><span class="kw">impl</span>&lt;S: std::error::Error&gt; From&lt;MessageSenderError&gt; <span class="kw">for </span>Error&lt;S&gt; {
-<a href=#95 id=95 data-nosnippet>95</a>    <span class="kw">fn </span>from(v: MessageSenderError) -&gt; <span class="self">Self </span>{
-<a href=#96 id=96 data-nosnippet>96</a>        <span class="self">Self</span>::MessageSenderError(Box::new(v))
-<a href=#97 id=97 data-nosnippet>97</a>    }
-<a href=#98 id=98 data-nosnippet>98</a>}
-<a href=#99 id=99 data-nosnippet>99</a>
-<a href=#100 id=100 data-nosnippet>100</a><span class="kw">impl</span>&lt;S: StoreError&gt; From&lt;S&gt; <span class="kw">for </span>Error&lt;S&gt; {
-<a href=#101 id=101 data-nosnippet>101</a>    <span class="kw">fn </span>from(e: S) -&gt; <span class="self">Self </span>{
-<a href=#102 id=102 data-nosnippet>102</a>        <span class="self">Self</span>::Store(e)
-<a href=#103 id=103 data-nosnippet>103</a>    }
-<a href=#104 id=104 data-nosnippet>104</a>}
+<a href=#62 id=62 data-nosnippet>62</a>    <span class="attr">#[error(<span class="string">"failed to upload attachment: {0}"</span>)]
+<a href=#63 id=63 data-nosnippet>63</a>    </span>AttachmentUploadError(<span class="attr">#[from] </span>libsignal_service::sender::AttachmentUploadError),
+<a href=#64 id=64 data-nosnippet>64</a>    <span class="attr">#[error(<span class="string">"unknown group"</span>)]
+<a href=#65 id=65 data-nosnippet>65</a>    </span>UnknownGroup,
+<a href=#66 id=66 data-nosnippet>66</a>    <span class="attr">#[error(<span class="string">"unknown recipient"</span>)]
+<a href=#67 id=67 data-nosnippet>67</a>    </span>UnknownRecipient,
+<a href=#68 id=68 data-nosnippet>68</a>    <span class="attr">#[error(<span class="string">"timeout: {0}"</span>)]
+<a href=#69 id=69 data-nosnippet>69</a>    </span>Timeout(<span class="attr">#[from] </span>tokio::time::error::Elapsed),
+<a href=#70 id=70 data-nosnippet>70</a>    <span class="attr">#[error(<span class="string">"store error: {0}"</span>)]
+<a href=#71 id=71 data-nosnippet>71</a>    </span>Store(S),
+<a href=#72 id=72 data-nosnippet>72</a>    <span class="attr">#[error(<span class="string">"push challenge required (not implemented)"</span>)]
+<a href=#73 id=73 data-nosnippet>73</a>    </span>PushChallengeRequired,
+<a href=#74 id=74 data-nosnippet>74</a>    <span class="attr">#[error(<span class="string">"Not allowed to request verification code, reason unknown: {0:?}"</span>)]
+<a href=#75 id=75 data-nosnippet>75</a>    </span>RequestingCodeForbidden(RegistrationSessionMetadataResponse),
+<a href=#76 id=76 data-nosnippet>76</a>    <span class="attr">#[error(<span class="string">"attachment sha256 checksum did not match"</span>)]
+<a href=#77 id=77 data-nosnippet>77</a>    </span>UnexpectedAttachmentChecksum,
+<a href=#78 id=78 data-nosnippet>78</a>    <span class="attr">#[error(<span class="string">"Unverified registration session (i.e. wrong verification code)"</span>)]
+<a href=#79 id=79 data-nosnippet>79</a>    </span>UnverifiedRegistrationSession,
+<a href=#80 id=80 data-nosnippet>80</a>    <span class="attr">#[error(<span class="string">"profile cipher error"</span>)]
+<a href=#81 id=81 data-nosnippet>81</a>    </span>ProfileCipherError(<span class="attr">#[from] </span>libsignal_service::profile_cipher::ProfileCipherError),
+<a href=#82 id=82 data-nosnippet>82</a>    <span class="attr">#[error(<span class="string">"An operation was requested that requires the registration to be primary, but it was only secondary"</span>)]
+<a href=#83 id=83 data-nosnippet>83</a>    </span>NotPrimaryDevice,
+<a href=#84 id=84 data-nosnippet>84</a>    <span class="attr">#[error(<span class="string">"An operation was requested that requires the registration to be secondary, but it was primary"</span>)]
+<a href=#85 id=85 data-nosnippet>85</a>    </span>NotSecondaryDevice,
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="attr">#[error(<span class="string">"Failed to get initial messages after uploading pre-keys"</span>)]
+<a href=#87 id=87 data-nosnippet>87</a>    </span>UpdatePreKeyFailure,
+<a href=#88 id=88 data-nosnippet>88</a>    <span class="attr">#[error(<span class="string">"invalid device ID (out of bounds)"</span>)]
+<a href=#89 id=89 data-nosnippet>89</a>    </span>InvalidDeviceId,
+<a href=#90 id=90 data-nosnippet>90</a>    <span class="attr">#[error(<span class="string">"invalid Signal username: {0}"</span>)]
+<a href=#91 id=91 data-nosnippet>91</a>    </span>InvalidUsername(<span class="attr">#[from] </span>UsernameError),
+<a href=#92 id=92 data-nosnippet>92</a>    <span class="attr">#[error(<span class="string">"link preview error: {0}"</span>)]
+<a href=#93 id=93 data-nosnippet>93</a>    </span>LinkPreview(<span class="attr">#[from] </span><span class="kw">crate</span>::model::previews::Error),
+<a href=#94 id=94 data-nosnippet>94</a>}
+<a href=#95 id=95 data-nosnippet>95</a>
+<a href=#96 id=96 data-nosnippet>96</a><span class="kw">impl</span>&lt;S: std::error::Error&gt; From&lt;MessageSenderError&gt; <span class="kw">for </span>Error&lt;S&gt; {
+<a href=#97 id=97 data-nosnippet>97</a>    <span class="kw">fn </span>from(v: MessageSenderError) -&gt; <span class="self">Self </span>{
+<a href=#98 id=98 data-nosnippet>98</a>        <span class="self">Self</span>::MessageSenderError(Box::new(v))
+<a href=#99 id=99 data-nosnippet>99</a>    }
+<a href=#100 id=100 data-nosnippet>100</a>}
+<a href=#101 id=101 data-nosnippet>101</a>
+<a href=#102 id=102 data-nosnippet>102</a><span class="kw">impl</span>&lt;S: StoreError&gt; From&lt;S&gt; <span class="kw">for </span>Error&lt;S&gt; {
+<a href=#103 id=103 data-nosnippet>103</a>    <span class="kw">fn </span>from(e: S) -&gt; <span class="self">Self </span>{
+<a href=#104 id=104 data-nosnippet>104</a>        <span class="self">Self</span>::Store(e)
+<a href=#105 id=105 data-nosnippet>105</a>    }
+<a href=#106 id=106 data-nosnippet>106</a>}
 </code></pre></div></section></main></body></html>
