@@ -81,6 +81,39 @@ impl<R: RangeBounds<u64>> MessagesQueryParams<R> {
     }
 }
 
+#[derive(Default)]
+pub struct ClearParams {
+    pub metadata: bool,
+    pub keys: bool,
+    pub threads: bool,
+    pub avatars: bool,
+    pub messages: bool,
+    pub stickers: bool,
+    pub stories: bool,
+}
+
+impl ClearParams {
+    pub fn everything() -> Self {
+        Self {
+            metadata: true,
+            keys: true,
+            threads: true,
+            avatars: true,
+            messages: true,
+            stickers: true,
+            stories: true,
+        }
+    }
+
+    pub fn messages() -> Self {
+        Self {
+            messages: true,
+            stories: true,
+            ..Default::default()
+        }
+    }
+}
+
 /// An error trait implemented by store error types
 pub trait StoreError: std::error::Error + Sync + Send {}
 
@@ -130,9 +163,6 @@ pub trait StateStore {
     /// Returns whether this store contains registration data or not
     fn is_registered(&self) -> impl Future<Output = bool>;
 
-    /// Clear all account state (registration, keys, settings), but keep received messages, groups and contacts.
-    fn clear_registration(&mut self) -> impl Future<Output = Result<(), Self::StateStoreError>>;
-
     fn fetch_master_key(
         &self,
     ) -> impl Future<Output = Result<Option<MasterKey>, Self::StateStoreError>>;
@@ -170,16 +200,7 @@ pub trait ContentsStore: Send + Sync {
     /// Iterator over all stored sticker packs
     type StickerPacksIter: Iterator<Item = Result<StickerPack, Self::ContentsStoreError>>;
 
-    // Clear all profiles
-    fn clear_profiles(&mut self) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
-
-    // Clear all stored messages
-    fn clear_contents(&mut self) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
-
     // Messages
-
-    /// Clear all stored messages.
-    fn clear_messages(&mut self) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
 
     /// Clear the messages in a thread.
     fn clear_thread(
@@ -288,9 +309,6 @@ pub trait ContentsStore: Send + Sync {
 
     // Contacts
 
-    /// Clear all saved synchronized contact data
-    fn clear_contacts(&mut self) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
-
     /// Save a contact
     fn save_contact(
         &mut self,
@@ -307,9 +325,6 @@ pub trait ContentsStore: Send + Sync {
         &self,
         id: &ServiceId,
     ) -> impl Future<Output = Result<Option<Contact>, Self::ContentsStoreError>> + Send;
-
-    /// Delete all cached group data
-    fn clear_groups(&mut self) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
 
     /// Save a group in the cache. This clears its [left](Self::mark_group_left) mark.
     fn save_group(
@@ -502,6 +517,7 @@ pub trait Store:
     /// This can be useful when resetting an existing client.
     fn clear(
         &mut self,
+        params: ClearParams,
     ) -> impl Future<Output = Result<(), <Self as StateStore>::StateStoreError>> + Send;
 
     fn aci_protocol_store(&self) -> Self::AciStore;
