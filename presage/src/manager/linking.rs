@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::manager::registered::RegistrationData;
 use crate::model::settings::Settings;
-use crate::store::Store;
+use crate::store::{ClearParams, Store};
 use crate::{Error, Manager};
 
 use super::Registered;
@@ -69,7 +69,7 @@ impl<S: Store> Manager<S, Linking> {
     ) -> Result<Manager<S, Registered>, Error<S::Error>> {
         // clear the database: the moment we start the process, old API credentials are invalidated
         // and you won't be able to use this client anyways
-        store.clear_registration().await?;
+        store.clear(ClearParams::everything()).await?;
 
         // generate a random alphanumeric 24 chars password
         let mut rng = rng();
@@ -197,7 +197,7 @@ impl<S: Store> Manager<S, Linking> {
                 Ok(manager)
             }
             Err(e) => {
-                store.clear_registration().await?;
+                store.clear(ClearParams::everything()).await?;
                 Err(e)
             }
         }

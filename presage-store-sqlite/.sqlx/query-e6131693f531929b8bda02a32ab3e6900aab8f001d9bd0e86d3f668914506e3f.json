@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM pre_key_metadata",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "e6131693f531929b8bda02a32ab3e6900aab8f001d9bd0e86d3f668914506e3f"
+}
