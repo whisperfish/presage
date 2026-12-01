@@ -3039,18 +3039,16 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
     kind: ServiceIdKind,
 ) -> Result<(), libsignal_service::push_service::ServiceError> {
     // Nothing to ask when the schedule rotates them anyway.
-    // let due = store.signed_pre_keys_due_for_rotation().await?;
+    let due = store.signed_pre_keys_due_for_rotation().await?;
 
-    // TODO: The following code does not seem to work.
-    // After rotation, the check pre keys still fails.
-    // if !due && !account_manager.check_pre_keys(store, kind).await? {
-    //     tracing::warn!(?kind, "active pre-keys do not match the server, rotating");
-    //     account_manager.rotate_signed_pre_keys(store, kind).await?;
+    if !due && !account_manager.check_pre_keys(store, kind).await? {
+        tracing::warn!(?kind, "active pre-keys do not match the server, rotating");
+        account_manager.rotate_signed_pre_keys(store, kind).await?;
 
-    //     if !account_manager.check_pre_keys(store, kind).await? {
-    //         tracing::error!(?kind, "active pre-keys do not match the server even after rotation, which should not happen");
-    //     }
-    // }
+        if !account_manager.check_pre_keys(store, kind).await? {
+            tracing::error!(?kind, "active pre-keys do not match the server even after rotation, which should not happen");
+        }
+    }
 
     account_manager.update_pre_key_bundle(store, kind).await?;
 
