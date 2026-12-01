@@ -5,7 +5,7 @@ use libsignal_service::websocket::registration::VerificationTransport;
 use rand::distr::{Alphanumeric, SampleString};
 use tracing::trace;
 
-use crate::store::Store;
+use crate::store::{ClearParams, Store};
 use crate::{Error, Manager};
 
 use super::Confirmation;
@@ -85,7 +85,7 @@ impl<S: Store> Manager<S, Registration> {
             return Err(Error::AlreadyRegisteredError);
         }
 
-        store.clear_registration().await?;
+        store.clear(ClearParams::everything()).await?;
 
         // generate a random alphanumeric 24 chars password
         let mut rng = rand::rng();
