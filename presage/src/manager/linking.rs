@@ -134,12 +134,12 @@ impl<S: Store> Manager<S, Linking> {
                 let registration_data = RegistrationData {
                     signal_servers,
                     device_name: Some(device_name),
-                    phone_number: phonenumber_from_signal(&phone_number),
+                    phone_number: phone_number.as_ref().map(phonenumber_from_signal),
                     service_ids,
                     password,
                     device_id: Some(device_id.into()),
                     registration_id,
-                    pni_registration_id: Some(pni_registration_id),
+                    pni_registration_id,
                     profile_key,
                     ephemeral_backup_key,
                 };
@@ -150,12 +150,11 @@ impl<S: Store> Manager<S, Linking> {
                         aci_private_key,
                     ))
                     .await?;
-                store
-                    .set_pni_identity_key_pair(IdentityKeyPair::new(
-                        pni_public_key,
-                        pni_private_key,
-                    ))
-                    .await?;
+                if let (Some(public), Some(private)) = (pni_public_key, pni_private_key) {
+                    store
+                        .set_pni_identity_key_pair(IdentityKeyPair::new(public, private))
+                        .await?;
+                }
                 store
                     .store_master_key(
                         account_entropy_pool
