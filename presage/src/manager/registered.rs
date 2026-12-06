@@ -3012,7 +3012,7 @@ async fn set_account_attributes<S: Store>(
                 username_change_sync_message: true,
                 optional_phone_number: data.phone_number.is_none(),
             }),
-            discoverable_by_phone_number: true,
+            discoverable_by_phone_number: data.phone_number.is_some(),
             recovery_password: None,
             video: false,
             voice: false,
