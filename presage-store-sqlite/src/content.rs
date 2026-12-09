@@ -228,6 +228,53 @@ impl ContentsStore for SqliteStore {
         Ok(res.rows_affected() > 0)
     }
 
+    async fn delete_messages(
+        &mut self,
+        thread: &Thread,
+        targets: &[(ServiceId, u64)],
+    ) -> Result<Vec<Content>, Self::ContentsStoreError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (group_master_key, recipient_id) = thread.unzip();
+        let mut transaction = self.begin_write().await.into_protocol_error()?;
+        let mut deleted = Vec::with_capacity(targets.len());
+        for &(sender, timestamp) in targets {
+            let timestamp: i64 = timestamp
+                .try_into()
+                .map_err(|_| SqliteStoreError::InvalidFormat)?;
+            let sender_service_id = sender.service_id_string();
+            let rows = query_as!(
+                SqlMessage,
+                r#"DELETE FROM thread_messages
+                WHERE ts = ? AND sender_service_id = ? AND thread_id = (
+                    SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
+                RETURNING
+                    ts AS "ts: _",
+                    server_ts AS "server_ts: _",
+                    sender_service_id,
+                    sender_device_id AS "sender_device_id: _",
+                    destination_service_id,
+                    needs_receipt,
+                    unidentified_sender,
+                    content_body,
+                    was_plaintext,
+                    pni_verified"#,
+                timestamp,
+                sender_service_id,
+                group_master_key,
+                recipient_id,
+            )
+            .fetch_all(&mut *transaction)
+            .await?;
+            for row in rows {
+                deleted.push(row.try_into()?);
+            }
+        }
+        transaction.commit().await.into_protocol_error()?;
+        Ok(deleted)
+    }
+
     async fn message(
         &self,
         thread: &Thread,
@@ -1116,6 +1163,60 @@ mod test {
         assert_eq!(store.sticker_pack_ids().await?, vec![pack.id.clone()]);
         store.remove_sticker_pack(&pack.id).await?;
         assert!(!store.has_sticker_pack(&pack.id).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_messages_returns_deleted_contents() -> Result<(), Box<dyn std::error::Error>> {
+        use presage::libsignal_service::content::ContentBody;
+        use presage::proto::DataMessage;
+
+        let mut store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let alice = ServiceId::Aci(Aci::from(Uuid::from_u128(1)));
+        let bob = ServiceId::Aci(Aci::from(Uuid::from_u128(2)));
+        let thread = Thread::Contact(alice);
+        for (sender, ts, body) in [
+            (alice, 100u64, "one"),
+            (alice, 200, "two"),
+            (bob, 300, "three"),
+        ] {
+            let at = DateTime::from_timestamp_millis(ts as i64).unwrap();
+            let content = Content {
+                metadata: Metadata {
+                    sender,
+                    destination: alice,
+                    sender_device: 1u8.try_into().unwrap(),
+                    client_timestamp: at,
+                    server_timestamp: at,
+                    needs_receipt: false,
+                    unidentified_sender: false,
+                    server_guid: None,
+                    was_plaintext: false,
+                    pni_verified: None,
+                },
+                body: ContentBody::DataMessage(DataMessage {
+                    timestamp: Some(ts),
+                    body: Some(body.into()),
+                    ..Default::default()
+                }),
+            };
+            store.save_message(&thread, content).await?;
+        }
+
+        let deleted = store
+            .delete_messages(&thread, &[(alice, 100), (bob, 200), (alice, 999)])
+            .await?;
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].metadata.sender, alice);
+        assert_eq!(deleted[0].metadata.client_timestamp.timestamp_millis(), 100);
+
+        let remaining: Vec<i64> = store
+            .messages(&thread, ..)
+            .await?
+            .map(|r| r.unwrap().metadata.client_timestamp.timestamp_millis())
+            .collect();
+        assert_eq!(remaining, [300, 200]);
 
         Ok(())
     }
