@@ -270,10 +270,20 @@ impl ContentsStore for SqliteStore {
         let params = params.into();
         let (group_master_key, recipient_id) = thread.unzip();
 
-        let (start_incl, start_excl) = params.range.start_bound().into_sql_bound();
-        let (end_incl, end_excl) = params.range.end_bound().into_sql_bound();
+        let first = match params.range.start_bound() {
+            Bound::Included(&ts) => to_sql_ts(ts),
+            Bound::Excluded(&ts) => to_sql_ts(ts).saturating_add(1),
+            Bound::Unbounded => i64::MIN,
+        };
+        let last = match params.range.end_bound() {
+            Bound::Included(&ts) => to_sql_ts(ts),
+            Bound::Excluded(&ts) => to_sql_ts(ts).saturating_sub(1),
+            Bound::Unbounded => i64::MAX,
+        };
 
         let rows = match (params.limit, params.order) {
+            (Some(0), _) => Vec::new(),
+            _ if first > last => Vec::new(),
             (None, MessageIterationOrder::TimestampDescending) => {
                 query_as!(
                     SqlMessage,
@@ -290,16 +300,13 @@ impl ContentsStore for SqliteStore {
                 pni_verified
             FROM thread_messages
             WHERE thread_id = (
-                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
-                AND coalesce(ts > ?, ts >= ?, true)
-                AND coalesce(ts < ?, ts <= ?, true)
-            ORDER BY ts DESC"#,
+                SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+                AND ts BETWEEN ?3 AND ?4
+            ORDER BY ts DESC, sender_service_id DESC"#,
                     group_master_key,
                     recipient_id,
-                    start_incl,
-                    start_excl,
-                    end_incl,
-                    end_excl
+                    first,
+                    last
                 )
                 .fetch_all(&self.db)
                 .await?
@@ -320,21 +327,19 @@ impl ContentsStore for SqliteStore {
                 pni_verified
             FROM thread_messages
             WHERE thread_id = (
-                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
-                AND coalesce(ts > ?, ts >= ?, true)
-                AND coalesce(ts < ?, ts <= ?, true)
-            ORDER BY ts DESC"#,
+                SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+                AND ts BETWEEN ?3 AND ?4
+            ORDER BY ts ASC, sender_service_id ASC"#,
                     group_master_key,
                     recipient_id,
-                    start_incl,
-                    start_excl,
-                    end_incl,
-                    end_excl
+                    first,
+                    last
                 )
                 .fetch_all(&self.db)
                 .await?
             }
             (Some(limit), MessageIterationOrder::TimestampDescending) => {
+                let limit = i64::try_from(limit).unwrap_or(i64::MAX);
                 query_as!(
                     SqlMessage,
                     r#"SELECT
@@ -350,23 +355,21 @@ impl ContentsStore for SqliteStore {
                 pni_verified
             FROM thread_messages
             WHERE thread_id = (
-                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
-                AND coalesce(ts > ?, ts >= ?, true)
-                AND coalesce(ts < ?, ts <= ?, true)
-            ORDER BY ts DESC
-            LIMIT ?"#,
+                SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+                AND ts BETWEEN ?3 AND ?4
+            ORDER BY ts DESC, sender_service_id DESC
+            LIMIT ?5"#,
                     group_master_key,
                     recipient_id,
-                    start_incl,
-                    start_excl,
-                    end_incl,
-                    end_excl,
-                    limit as i64
+                    first,
+                    last,
+                    limit
                 )
                 .fetch_all(&self.db)
                 .await?
             }
             (Some(limit), MessageIterationOrder::TimestampAscending) => {
+                let limit = i64::try_from(limit).unwrap_or(i64::MAX);
                 query_as!(
                     SqlMessage,
                     r#"SELECT
@@ -382,18 +385,15 @@ impl ContentsStore for SqliteStore {
                 pni_verified
             FROM thread_messages
             WHERE thread_id = (
-                SELECT id FROM threads WHERE group_master_key = ? OR recipient_id = ?)
-                AND coalesce(ts > ?, ts >= ?, true)
-                AND coalesce(ts < ?, ts <= ?, true)
-            ORDER BY ts ASC
-            LIMIT ?"#,
+                SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+                AND ts BETWEEN ?3 AND ?4
+            ORDER BY ts ASC, sender_service_id ASC
+            LIMIT ?5"#,
                     group_master_key,
                     recipient_id,
-                    start_incl,
-                    start_excl,
-                    end_incl,
-                    end_excl,
-                    limit as i64
+                    first,
+                    last,
+                    limit
                 )
                 .fetch_all(&self.db)
                 .await?
@@ -1035,18 +1035,8 @@ impl ThreadExt for Thread {
     }
 }
 
-trait BoundExt {
-    fn into_sql_bound(self) -> (Option<i64>, Option<i64>);
-}
-
-impl BoundExt for Bound<&u64> {
-    fn into_sql_bound(self) -> (Option<i64>, Option<i64>) {
-        match self {
-            Bound::Excluded(x) => (Some(*x as i64), None),
-            Bound::Included(x) => (None, Some(*x as i64)),
-            Bound::Unbounded => (None, None),
-        }
-    }
+fn to_sql_ts(ts: u64) -> i64 {
+    i64::try_from(ts).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -1116,6 +1106,97 @@ mod test {
         assert_eq!(store.sticker_pack_ids().await?, vec![pack.id.clone()]);
         store.remove_sticker_pack(&pack.id).await?;
         assert!(!store.has_sticker_pack(&pack.id).await?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn messages_range_and_index() -> Result<(), Box<dyn std::error::Error>> {
+        use presage::libsignal_service::content::ContentBody;
+        use presage::proto::DataMessage;
+        use sqlx::Row as _;
+
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let sender = ServiceId::Aci(Aci::from(Uuid::from_u128(1)));
+        let thread = Thread::Contact(sender);
+        for ts in [100u64, 200, 300] {
+            let at = DateTime::from_timestamp_millis(ts as i64).unwrap();
+            let content = Content {
+                metadata: Metadata {
+                    sender,
+                    destination: sender,
+                    sender_device: 1u8.try_into().unwrap(),
+                    client_timestamp: at,
+                    server_timestamp: at,
+                    needs_receipt: false,
+                    unidentified_sender: false,
+                    server_guid: None,
+                    was_plaintext: false,
+                    pni_verified: None,
+                },
+                body: ContentBody::DataMessage(DataMessage {
+                    timestamp: Some(ts),
+                    body: Some(format!("m{ts}")),
+                    ..Default::default()
+                }),
+            };
+            store.save_message(&thread, content).await?;
+        }
+
+        let asc: Vec<u64> = store
+            .messages(
+                &thread,
+                MessagesQueryParams {
+                    range: ..u64::MAX,
+                    limit: None,
+                    order: MessageIterationOrder::TimestampAscending,
+                },
+            )
+            .await?
+            .map(|r| r.unwrap().metadata.client_timestamp.timestamp_millis() as u64)
+            .collect();
+        assert_eq!(asc, [100, 200, 300]);
+
+        let desc: Vec<u64> = store
+            .messages(
+                &thread,
+                MessagesQueryParams {
+                    range: 100..=300,
+                    limit: Some(2),
+                    order: MessageIterationOrder::TimestampDescending,
+                },
+            )
+            .await?
+            .map(|r| r.unwrap().metadata.client_timestamp.timestamp_millis() as u64)
+            .collect();
+        assert_eq!(desc, [300, 200]);
+
+        let plan: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN
+             SELECT ts FROM thread_messages
+             WHERE thread_id = (SELECT id FROM threads WHERE recipient_id = ?1)
+               AND ts BETWEEN ?2 AND ?3
+             ORDER BY ts DESC, sender_service_id DESC
+             LIMIT ?4",
+        )
+        .bind(sender.raw_uuid())
+        .bind(0i64)
+        .bind(1000i64)
+        .bind(50i64)
+        .fetch_all(&store.db)
+        .await?
+        .into_iter()
+        .map(|row| row.get::<String, _>(3))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("thread_messages_thread_ts_sender")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
 
         Ok(())
     }
