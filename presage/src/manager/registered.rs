@@ -713,7 +713,7 @@ impl<S: Store> Manager<S, Registered> {
             async move {
                 loop {
                     match state.encrypted_messages.next().await {
-                        Some(Ok(Incoming::Envelope(envelope))) => {
+                        Some(Ok(Incoming::Envelope { envelope, ack })) => {
                             let envelope = {
                                 // the permit is released at the end of the block (impl Drop)
                                 match envelope.parse_destination_service_id() {
@@ -761,6 +761,7 @@ impl<S: Store> Manager<S, Registered> {
                                             error = ?e,
                                             "got error decrypting a message"
                                         );
+                                        ack.ack();
                                         return Some((
                                             Received::DecryptionError(content.metadata.sender),
                                             state,
@@ -1159,6 +1160,7 @@ impl<S: Store> Manager<S, Registered> {
                                         error!(%error, "error saving message to store");
                                     }
 
+                                    ack.ack();
                                     return Some((Received::Content(Box::new(content)), state));
                                 }
                                 Ok(None) => {
@@ -1168,11 +1170,13 @@ impl<S: Store> Manager<S, Registered> {
                                     error!(%error, "error opening envelope, message will be skipped!");
                                     if let libsignal_service::prelude::ServiceError::SealedSenderDecryptionError(libsignal_service::cipher::SealedSenderDecryptionError { sender: Some(sender), .. }) = &error {
                                         if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
+                                            ack.ack();
                                             return Some((Received::DecryptionError(sender), state));
                                         }
                                     }
                                 }
                             }
+                            ack.ack();
                         }
                         Some(Ok(Incoming::QueueEmpty)) => {
                             debug!("got empty queue");
