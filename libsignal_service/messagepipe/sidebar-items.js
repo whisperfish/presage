@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Incoming"],"struct":["MessagePipe"]};
+window.SIDEBAR_ITEMS = {"enum":["Incoming"],"struct":["AckHandle","MessagePipe"]};
