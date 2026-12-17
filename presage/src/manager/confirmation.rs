@@ -29,6 +29,10 @@ pub struct Confirmation {
 }
 
 impl<S: Store> Manager<S, Confirmation> {
+    pub fn phone_number(&self) -> &PhoneNumber {
+        &self.state.phone_number
+    }
+
     /// Confirm a newly registered account using the code you
     /// received by SMS or phone call.
     ///

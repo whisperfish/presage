@@ -13,7 +13,7 @@ pub use self::linking::Linking;
 pub use self::registered::{
     Registered, RegistrationData, RegistrationType, LONG_TEXT_CONTENT_TYPE,
 };
-pub use self::registration::{Registration, RegistrationOptions};
+pub use self::registration::{Registration, RegistrationOptions, RegistrationProgress};
 
 /// Signal manager
 ///
