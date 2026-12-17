@@ -1,7 +1,10 @@
 use libsignal_service::configuration::SignalServers;
 use libsignal_service::prelude::phonenumber::PhoneNumber;
-use libsignal_service::push_service::PushService;
-use libsignal_service::websocket::registration::VerificationTransport;
+use libsignal_service::push_service::{PushService, ServiceError};
+use libsignal_service::websocket::registration::{
+    RegistrationSessionMetadataResponse, VerificationTransport,
+};
+use libsignal_service::websocket::{SignalWebSocket, Unidentified};
 use rand::distr::{Alphanumeric, SampleString};
 use tracing::trace;
 
@@ -18,6 +21,54 @@ pub struct RegistrationOptions<'a> {
     pub use_voice_call: bool,
     pub captcha: Option<&'a str>,
     pub force: bool,
+    /// Verification session of an earlier attempt for the same number, reused while the
+    /// server still knows it. See [`RegistrationProgress`].
+    pub session_id: Option<&'a str>,
+}
+
+/// The verification session as last seen by [`Manager::register_with_progress`], also when
+/// registration fails (e.g. with [`Error::CaptchaRequired`]).
+#[derive(Debug, Clone, Default)]
+pub struct RegistrationProgress {
+    pub session: Option<RegistrationSessionMetadataResponse>,
+}
+
+impl RegistrationProgress {
+    fn saw(&mut self, session: &RegistrationSessionMetadataResponse) {
+        self.session = Some(session.clone());
+    }
+
+    fn saw_error(&mut self, error: &ServiceError) {
+        match error {
+            ServiceError::VerificationSessionRateLimited { session, .. }
+            | ServiceError::TokenNotAccepted(session)
+            | ServiceError::RegistrationSessionConflict(session)
+            | ServiceError::InvalidTransportMode(session) => self.saw(session),
+            _ => {}
+        }
+    }
+}
+
+async fn reuse_or_create_session(
+    ws: &mut SignalWebSocket<Unidentified>,
+    number: &str,
+    session_id: Option<&str>,
+) -> Result<RegistrationSessionMetadataResponse, ServiceError> {
+    if let Some(id) = session_id {
+        // An empty PATCH changes nothing and returns the session's metadata.
+        match ws
+            .patch_verification_session(id, None, None, None, None, None)
+            .await
+        {
+            Ok(session) => return Ok(session),
+            Err(ServiceError::NoSuchSession | ServiceError::InvalidVerificationSessionId) => {
+                trace!("verification session expired, creating a new one");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    ws.create_verification_session(number, None, None, None)
+        .await
 }
 
 /// Manager state where it is possible to register a new main device
@@ -55,6 +106,7 @@ impl<S: Store> Manager<S, Registration> {
     ///             use_voice_call: false,
     ///             captcha: Some("signalcaptcha://..."),
     ///             force: false,
+    ///             session_id: None,
     ///         },
     ///     )
     ///     .await?;
@@ -63,8 +115,24 @@ impl<S: Store> Manager<S, Registration> {
     /// }
     /// ```
     pub async fn register(
+        store: S,
+        registration_options: RegistrationOptions<'_>,
+    ) -> Result<Manager<S, Confirmation>, Error<S::Error>> {
+        Self::register_with_progress(
+            store,
+            registration_options,
+            &mut RegistrationProgress::default(),
+        )
+        .await
+    }
+
+    /// Like [`Manager::register`], but records the verification session in `progress`, so a
+    /// retry (e.g. after solving a captcha) can pass its id in
+    /// [`RegistrationOptions::session_id`] instead of opening a new session.
+    pub async fn register_with_progress(
         mut store: S,
         registration_options: RegistrationOptions<'_>,
+        progress: &mut RegistrationProgress,
     ) -> Result<Manager<S, Confirmation>, Error<S::Error>> {
         let RegistrationOptions {
             signal_servers,
@@ -72,6 +140,7 @@ impl<S: Store> Manager<S, Registration> {
             use_voice_call,
             mut captcha,
             force,
+            session_id,
         } = registration_options;
 
         if let Some(c) = captcha {
@@ -97,12 +166,17 @@ impl<S: Store> Manager<S, Registration> {
             .ws("/v1/websocket/", "/v1/keepalive", &[], None)
             .await?;
 
-        trace!("creating registration verification session");
+        trace!("getting registration verification session");
 
         let phone_number_string = phone_number.to_string();
-        let mut session = unidentified_websocket
-            .create_verification_session(&phone_number_string, None, None, None)
-            .await?;
+        let mut session = reuse_or_create_session(
+            &mut unidentified_websocket,
+            &phone_number_string,
+            session_id,
+        )
+        .await
+        .inspect_err(|e| progress.saw_error(e))?;
+        progress.saw(&session);
 
         if !session.allowed_to_request_code {
             if session.captcha_required() {
@@ -112,7 +186,9 @@ impl<S: Store> Manager<S, Registration> {
                 }
                 session = unidentified_websocket
                     .patch_verification_session(&session.id, None, None, None, captcha, None)
-                    .await?
+                    .await
+                    .inspect_err(|e| progress.saw_error(e))?;
+                progress.saw(&session);
             }
             if session.push_challenge_required() {
                 return Err(Error::PushChallengeRequired);
@@ -121,6 +197,20 @@ impl<S: Store> Manager<S, Registration> {
 
         if !session.allowed_to_request_code {
             return Err(Error::RequestingCodeForbidden(session));
+        }
+
+        // Requesting a code before the session allows it again only gets a 429.
+        let next_request = if use_voice_call {
+            session.next_call
+        } else {
+            session.next_sms
+        };
+        if let Some(seconds) = next_request.filter(|&s| s > 0) {
+            return Err(ServiceError::VerificationSessionRateLimited {
+                session,
+                retry_after: Some(chrono::Duration::seconds(seconds.into())),
+            }
+            .into());
         }
 
         trace!("requesting verification code");
@@ -135,7 +225,9 @@ impl<S: Store> Manager<S, Registration> {
                     VerificationTransport::Sms
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|e| progress.saw_error(e))?;
+        progress.saw(&session);
 
         let manager = Manager {
             store,
@@ -149,5 +241,32 @@ impl<S: Store> Manager<S, Registration> {
         };
 
         Ok(manager)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::push_service::ServiceError;
+
+    use super::RegistrationProgress;
+
+    #[test]
+    fn progress_keeps_session_from_errors() {
+        let session: super::RegistrationSessionMetadataResponse = serde_json::from_str(
+            r#"{"id":"abc","nextSms":30,"allowedToRequestCode":true,"verified":false}"#,
+        )
+        .unwrap();
+
+        let mut progress = RegistrationProgress::default();
+        progress.saw_error(&ServiceError::NoSuchSession);
+        assert!(progress.session.is_none());
+
+        progress.saw_error(&ServiceError::VerificationSessionRateLimited {
+            session,
+            retry_after: None,
+        });
+        let kept = progress.session.unwrap();
+        assert_eq!(kept.id, "abc");
+        assert_eq!(kept.next_sms, Some(30));
     }
 }
