@@ -100,7 +100,7 @@ struct ServiceCipherContext {
 
 impl ServiceCipherContext {
     fn new(data: &RegistrationData) -> Self {
-        let configuration: ServiceConfiguration = data.signal_servers.into();
+        let configuration = ServiceConfiguration::from(&data.signal_servers);
         let device_id = data.device_id();
         Self {
             trust_roots: configuration.unidentified_sender_trust_roots,
@@ -154,7 +154,7 @@ impl Registered {
     }
 
     fn servers(&self) -> SignalServers {
-        self.data.signal_servers
+        self.data.signal_servers.clone()
     }
 
     fn service_configuration(&self) -> ServiceConfiguration {
