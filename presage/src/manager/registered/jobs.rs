@@ -324,9 +324,8 @@ pub(super) fn connection_failed<E: std::error::Error>(error: &Error<E>) -> bool 
         matches!(
             error,
             ServiceError::Timeout { .. }
-                | ServiceError::SendError { .. }
                 | ServiceError::IO(_)
-                | ServiceError::WsError(_)
+                | ServiceError::WebSocket(_)
                 | ServiceError::WsClosing { .. }
                 | ServiceError::RateLimitExceeded { .. }
         )
@@ -544,11 +543,8 @@ mod tests {
     #[test]
     fn only_a_failed_connection_is_tried_again() {
         let failed = |error| connection_failed(&Error::<Infallible>::ServiceError(error));
-        assert!(failed(ServiceError::SendError {
-            reason: "connection closed before message completed".into()
-        }));
         assert!(failed(ServiceError::IO(std::io::Error::other("reset"))));
-        assert!(failed(ServiceError::Timeout { reason: "late" }));
+        assert!(failed(ServiceError::Timeout { attempts: 3 }));
         assert!(!failed(ServiceError::Unauthorized));
         assert!(!connection_failed(&Error::<Infallible>::UnknownGroup));
     }
