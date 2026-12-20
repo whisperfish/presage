@@ -11,7 +11,7 @@ use libsignal_service::{
     envelope::Envelope,
     groups_v2::{GroupsManager, InMemoryCredentialsCache},
     libsignal_account_keys::AccountEntropyPool,
-    messagepipe::{Incoming, MessagePipe},
+    messagepipe::{AckHandle, Incoming, MessagePipe},
     prelude::ServiceError,
     proto::{
         receipt_message,
@@ -192,8 +192,8 @@ impl<S: Store> Receiver<S> {
                 Either::Right((incoming, _)) => incoming,
             };
             match incoming {
-                Some(Ok(Incoming::Envelope(envelope))) => {
-                    if let Some(received) = self.handle_envelope(envelope).await {
+                Some(Ok(Incoming::Envelope { envelope, ack })) => {
+                    if let Some(received) = self.handle_envelope(envelope, ack).await {
                         return Some(received);
                     }
                 }
@@ -223,12 +223,13 @@ impl<S: Store> Receiver<S> {
         }
     }
 
-    async fn handle_envelope(&mut self, envelope: Envelope) -> Option<Received> {
+    async fn handle_envelope(&mut self, envelope: Envelope, ack: AckHandle) -> Option<Received> {
         // Not while a send steps the same session.
         let step = self.manager.state.session_step.clone().lock_owned().await;
         let opened = match envelope.parse_destination_service_id() {
             None => {
                 warn!("Message has no destination service ID, dropping.");
+                ack.ack();
                 return None;
             }
             Some(ServiceId::Aci(_)) => {
@@ -242,6 +243,7 @@ impl<S: Store> Receiver<S> {
                     && envelope.parse_source_service_id().is_none()
                 {
                     warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
+                    ack.ack();
                     return None;
                 }
                 self.manager
@@ -251,7 +253,7 @@ impl<S: Store> Receiver<S> {
             }
         };
         drop(step);
-        match opened {
+        let received = match opened {
             Ok(Some(content)) => self.handle_content(content).await,
             Ok(None) => {
                 debug!("empty envelope, message will be skipped!");
@@ -265,12 +267,15 @@ impl<S: Store> Receiver<S> {
                 }) = &error
                 {
                     if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
+                        ack.ack();
                         return Some(Received::DecryptionError(sender));
                     }
                 }
                 None
             }
-        }
+        };
+        ack.ack();
+        received
     }
 
     async fn handle_content(&mut self, mut content: Content) -> Option<Received> {
