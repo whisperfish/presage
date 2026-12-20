@@ -90,7 +90,8 @@ impl<S: Store> Manager<S, Registration> {
         let mut rng = rand::rng();
         let password = Alphanumeric.sample_string(&mut rng, 24);
 
-        let mut unidentified_push_service = crate::client::push_service(signal_servers, None);
+        let mut unidentified_push_service =
+            crate::client::push_service(signal_servers.clone(), None);
         let mut unidentified_websocket = unidentified_push_service
             .ws("/v1/websocket/", "/v1/keepalive", &[], None)
             .await?;

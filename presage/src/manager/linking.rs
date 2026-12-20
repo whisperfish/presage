@@ -78,7 +78,7 @@ impl<S: Store> Manager<S, Linking> {
         let mut signaling_key = [0u8; 52];
         rng.fill_bytes(&mut signaling_key);
 
-        let push_service = crate::client::push_service(signal_servers, None);
+        let push_service = crate::client::push_service(signal_servers.clone(), None);
 
         let (tx, mut rx) = mpsc::channel(1);
 
