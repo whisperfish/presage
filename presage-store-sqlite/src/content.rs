@@ -20,7 +20,6 @@ use sqlx::{query, query_as, query_scalar, types::Json};
 use crate::{
     SqliteStore, SqliteStoreError,
     data::{SqlContact, SqlGroup, SqlMessage, SqlProfile, SqlStickerPack},
-    error::SqlxErrorExt,
 };
 
 impl ContentsStore for SqliteStore {
@@ -41,75 +40,6 @@ impl ContentsStore for SqliteStore {
 
     type StickerPacksIter =
         Box<dyn Iterator<Item = Result<StickerPack, Self::ContentsStoreError>> + Send + Sync>;
-
-    async fn clear_profiles(&mut self) -> Result<(), Self::ContentsStoreError> {
-        let mut transaction = self.begin_write().await.into_protocol_error()?;
-        query!("DELETE FROM profiles")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM profile_keys")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM profile_avatars")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await.into_protocol_error()?;
-        Ok(())
-    }
-
-    async fn clear_contents(&mut self) -> Result<(), Self::ContentsStoreError> {
-        let mut transaction = self.begin_write().await.into_protocol_error()?;
-        query!("DELETE FROM thread_messages")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM threads")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM contacts")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM contacts_verification_state")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM groups")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM group_avatars")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM sticker_packs")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM blocked_contacts")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM blocked_groups")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM stories")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM hidden_story_contacts")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM hidden_story_groups")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await.into_protocol_error()?;
-        Ok(())
-    }
-
-    async fn clear_messages(&mut self) -> Result<(), Self::ContentsStoreError> {
-        let mut transaction = self.begin_write().await.into_protocol_error()?;
-        query!("DELETE FROM thread_messages")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM threads")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await.into_protocol_error()?;
-        Ok(())
-    }
 
     async fn clear_thread(&mut self, thread: &Thread) -> Result<(), Self::ContentsStoreError> {
         let (group_master_key, recipient_id) = thread.unzip();
@@ -403,21 +333,6 @@ impl ContentsStore for SqliteStore {
         Ok(Box::new(rows.into_iter().map(TryInto::try_into)))
     }
 
-    async fn clear_contacts(&mut self) -> Result<(), Self::ContentsStoreError> {
-        let mut transaction = self.begin_write().await.into_protocol_error()?;
-        query!("DELETE FROM contacts")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM blocked_contacts")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM contacts_verification_state")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await.into_protocol_error()?;
-        Ok(())
-    }
-
     async fn save_contact(&mut self, contact: &Contact) -> Result<(), Self::ContentsStoreError> {
         let profile_key: &[u8] = contact.profile_key.as_ref();
         let avatar_bytes = contact.avatar.as_ref().map(|a| a.reader.to_vec());
@@ -521,24 +436,6 @@ impl ContentsStore for SqliteStore {
         .await?
         .map(TryInto::try_into)
         .transpose()
-    }
-
-    async fn clear_groups(&mut self) -> Result<(), Self::ContentsStoreError> {
-        let mut transaction = self.begin_write().await.into_protocol_error()?;
-        query!("DELETE FROM groups")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM group_avatars")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM left_groups")
-            .execute(&mut *transaction)
-            .await?;
-        query!("DELETE FROM blocked_groups")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await.into_protocol_error()?;
-        Ok(())
     }
 
     async fn save_group(
