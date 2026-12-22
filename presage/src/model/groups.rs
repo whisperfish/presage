@@ -1,5 +1,5 @@
 use libsignal_service::{
-    groups_v2::{AccessRequired, Role},
+    groups_v2::{AccessRequired, GroupInviteLink, Role},
     prelude::{ProfileKey, Timer, Uuid},
     protocol::Aci,
 };
@@ -40,6 +40,18 @@ impl Group {
     /// Whether `aci` is a full member (not only invited or requesting to join).
     pub fn is_member(&self, aci: &Aci) -> bool {
         self.members.iter().any(|member| member.aci == *aci)
+    }
+
+    /// The group's invite link, if it is turned on.
+    pub fn invite_link(&self, master_key: [u8; 32]) -> Option<GroupInviteLink> {
+        let open = matches!(
+            self.access_control.as_ref()?.add_from_invite_link,
+            AccessRequired::Any | AccessRequired::Administrator
+        );
+        (open && !self.invite_link_password.is_empty()).then(|| GroupInviteLink {
+            master_key,
+            password: self.invite_link_password.clone(),
+        })
     }
 }
 
@@ -143,5 +155,54 @@ impl From<libsignal_service::groups_v2::AccessControl> for AccessControl {
             add_from_invite_link: val.add_from_invite_link,
             member_label: val.member_label,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(access: Option<AccessRequired>, password: Vec<u8>) -> Group {
+        Group {
+            title: String::new(),
+            avatar: String::new(),
+            disappearing_messages_timer: None,
+            access_control: access.map(|add_from_invite_link| AccessControl {
+                attributes: AccessRequired::Member,
+                members: AccessRequired::Member,
+                add_from_invite_link,
+                member_label: AccessRequired::Member,
+            }),
+            revision: 0,
+            members: Vec::new(),
+            pending_members: Vec::new(),
+            requesting_members: Vec::new(),
+            invite_link_password: password,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn invite_link_is_available_when_open() {
+        let master_key = [7; 32];
+        for access in [AccessRequired::Any, AccessRequired::Administrator] {
+            let link = group(Some(access), vec![1, 2, 3])
+                .invite_link(master_key)
+                .unwrap();
+            assert_eq!(link.master_key, master_key);
+            assert_eq!(link.password, vec![1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn invite_link_is_absent_when_closed_or_has_no_password() {
+        let master_key = [7; 32];
+        assert!(group(Some(AccessRequired::Unsatisfiable), vec![1])
+            .invite_link(master_key)
+            .is_none());
+        assert!(group(Some(AccessRequired::Any), Vec::new())
+            .invite_link(master_key)
+            .is_none());
+        assert!(group(None, vec![1]).invite_link(master_key).is_none());
     }
 }
