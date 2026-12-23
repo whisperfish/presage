@@ -717,6 +717,7 @@ impl<S: Store> Manager<S, Registered> {
                                 match envelope.parse_destination_service_id() {
                                     None => {
                                         warn!("Message has no destination service ID, dropping.");
+                                        ack.ack();
                                         continue;
                                     }
                                     Some(ServiceId::Aci(_)) => {
@@ -731,6 +732,7 @@ impl<S: Store> Manager<S, Registered> {
                                             && envelope.parse_source_service_id().is_none()
                                         {
                                             warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
+                                            ack.ack();
                                             continue;
                                         }
                                         state
@@ -746,6 +748,7 @@ impl<S: Store> Manager<S, Registered> {
                                     match is_blocked(&state.manager.store, &content).await {
                                         Ok(true) => {
                                             debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
+                                            ack.ack();
                                             continue;
                                         }
                                         Ok(false) => {}
