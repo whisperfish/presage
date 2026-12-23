@@ -31,8 +31,8 @@ use libsignal_service::{
         NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
     },
     protocol::{
-        Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
-        Username,
+        Aci, DeviceId, Direction, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId,
+        ServiceIdKind, SignalProtocolError, Username,
     },
     provisioning::ProvisioningError,
     push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
@@ -2307,21 +2307,34 @@ async fn save_contact_record<S: Store>(
             Ok(identity_key) => {
                 let address =
                     ProtocolAddress::new(Aci::from(aci).service_id_string(), *DEFAULT_DEVICE_ID);
-                let mut protocol_store = store.aci_protocol_store();
-                let known = protocol_store.get_identity(&address).await?;
-                if known.as_ref() != Some(&identity_key) {
-                    if known.is_some() {
-                        warn!(%aci, "identity key changed by the storage service");
-                    }
-                    protocol_store
-                        .save_identity(&address, &identity_key)
-                        .await?;
-                }
+                save_contact_identity(&mut store.aci_protocol_store(), &address, &identity_key)
+                    .await?;
             }
             Err(error) => warn!(%error, %aci, "invalid identity key in contact record"),
         }
     }
     Ok(true)
+}
+
+async fn save_contact_identity<I: IdentityKeyStore>(
+    protocol_store: &mut I,
+    address: &ProtocolAddress,
+    identity_key: &IdentityKey,
+) -> Result<(), SignalProtocolError> {
+    let known = protocol_store.get_identity(address).await?;
+    // A changed key is taken from storage only if the store would trust it.
+    if known.as_ref() != Some(identity_key)
+        && (known.is_none()
+            || protocol_store
+                .is_trusted_identity(address, identity_key, Direction::Receiving)
+                .await?)
+    {
+        if known.is_some() {
+            warn!(%address, "identity key changed by the storage service");
+        }
+        protocol_store.save_identity(address, identity_key).await?;
+    }
+    Ok(())
 }
 
 /// Incoming messages keep known groups current, so only unknown ones are fetched.
@@ -3063,4 +3076,30 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::protocol::{IdentityKeyPair, InMemIdentityKeyStore};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn contact_record_does_not_replace_a_key_the_store_distrusts() {
+        let mut rng = rand::rng();
+        // Never trusts a changed key.
+        let mut store = InMemIdentityKeyStore::new(IdentityKeyPair::generate(&mut rng), 1);
+        let address = ProtocolAddress::new(Uuid::from_u128(1).to_string(), *DEFAULT_DEVICE_ID);
+        let first = *IdentityKeyPair::generate(&mut rng).identity_key();
+        let second = *IdentityKeyPair::generate(&mut rng).identity_key();
+
+        save_contact_identity(&mut store, &address, &first)
+            .await
+            .unwrap();
+        save_contact_identity(&mut store, &address, &second)
+            .await
+            .unwrap();
+
+        assert_eq!(store.get_identity(&address).await.unwrap(), Some(first));
+    }
 }
