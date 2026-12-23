@@ -27,8 +27,9 @@ use libsignal_service::{
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
-        AttachmentPointer, CallMessage, ContactRecord, DataMessage, EditMessage, GroupContextV2,
-        NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
+        typing_message, AttachmentPointer, CallMessage, ContactRecord, DataMessage, EditMessage,
+        GroupContextV2, NullMessage, ReceiptMessage, StoryMessage, SyncMessage, TypingMessage,
+        Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
@@ -393,6 +394,61 @@ impl<S: Store> Manager<S, Registered> {
             )
             .await?;
         Ok(())
+    }
+
+    /// Shows or hides "typing…" in the direct chat with `recipient`. Nothing is saved, and
+    /// the server does not keep it for a recipient who is offline.
+    pub async fn send_typing(
+        &self,
+        recipient: ServiceId,
+        started: bool,
+    ) -> Result<(), Error<S::Error>> {
+        let mut message_sender = self.new_message_sender().await?;
+        let certificate = self.sender_certificate().await?;
+        let unidentified_access = self.unidentified_access(&recipient, &certificate).await?;
+        let action = if started {
+            typing_message::Action::Started
+        } else {
+            typing_message::Action::Stopped
+        };
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Time went backwards")
+            .as_millis() as u64;
+        // Clients drop a typing message whose two timestamps differ.
+        let typing = TypingMessage {
+            timestamp: Some(timestamp),
+            action: Some(action.into()),
+            group_id: None,
+        };
+        message_sender
+            .send_message(
+                &recipient,
+                unidentified_access.as_ref(),
+                typing,
+                timestamp,
+                false,
+                true,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Tells `recipient` that the messages they sent at these timestamps were read. The
+    /// timestamps are the ones they put on them, not the server's.
+    pub async fn send_read_receipt(
+        &self,
+        recipient: ServiceId,
+        timestamps: Vec<u64>,
+    ) -> Result<(), Error<S::Error>> {
+        let mut message_sender = self.new_message_sender().await?;
+        self.send_receipt(
+            &mut message_sender,
+            recipient,
+            receipt_message::Type::Read,
+            timestamps,
+        )
+        .await
     }
 
     async fn account_entropy_pool(&self) -> Result<Option<AccountEntropyPool>, Error<S::Error>> {
