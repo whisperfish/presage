@@ -17,13 +17,13 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{decrypt_group, GroupOperations, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
-        receipt_message,
+        group_change, receipt_message,
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
@@ -1454,6 +1454,150 @@ impl<S: Store> Manager<S, Registered> {
             async move { sender.upload_attachment(spec, contents, &mut rng()).await }
         }));
         Ok(upload.await)
+    }
+
+    /// Leaves a group, or declines an invitation to it. The `master_key_bytes` is required to have
+    /// 32 elements.
+    ///
+    /// Removes this account's membership and any invitation (by ACI or PNI), then marks the group as
+    /// left. The members left behind are sent the change. Declining an invitation sends nothing,
+    /// which would disclose the ACI behind a PNI invitation.
+    ///
+    /// Returns `false` if the group lists this account in neither way. Fails with
+    /// [ServiceError::Unauthorized] if the server refuses the group to this account, as it does once
+    /// the account is out.
+    pub async fn leave_group(&mut self, master_key_bytes: &[u8]) -> Result<bool, Error<S::Error>> {
+        let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
+        let operations = GroupOperations::new(GroupSecretParams::derive_from_master_key(
+            GroupMasterKey::new(master_key),
+        ));
+        let aci = self.state.data.service_ids.aci();
+        let pni = self.state.data.service_ids.pni();
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+
+        // The server takes one removal of oneself per change.
+        let mut removed = 0;
+        let mut conflicts = 0;
+        while removed < 3 {
+            let group = match groups_manager
+                .fetch_encrypted_group(&mut rng(), &master_key)
+                .await
+            {
+                Ok(group) => group,
+                Err(ServiceError::Unauthorized) if removed > 0 => break,
+                Err(error) => return Err(error.into()),
+            };
+            let revision = group.version + 1;
+            let mut actions = group_change::Actions {
+                version: revision,
+                ..Default::default()
+            };
+
+            // Ids are compared encrypted, so nothing else in the group has to decrypt.
+            let membership = operations
+                .build_remove_member_action(aci)
+                .map_err(ServiceError::from)?;
+            let is_member = group
+                .members
+                .iter()
+                .any(|m| m.user_id == membership.deleted_user_id);
+            if is_member {
+                actions.delete_members.push(membership);
+            } else {
+                for id in [ServiceId::from(aci), ServiceId::from(pni)] {
+                    let invitation = operations
+                        .build_remove_pending_member_action(id)
+                        .map_err(ServiceError::from)?;
+                    let is_invited = group.members_pending_profile_key.iter().any(|p| {
+                        p.member
+                            .as_ref()
+                            .is_some_and(|m| m.user_id == invitation.deleted_user_id)
+                    });
+                    if is_invited {
+                        actions.delete_members_pending_profile_key.push(invitation);
+                        break;
+                    }
+                }
+                if actions.delete_members_pending_profile_key.is_empty() {
+                    break;
+                }
+            }
+
+            let change = match groups_manager
+                .modify_group(&mut rng(), &master_key, actions)
+                .await
+            {
+                Ok(change) => change,
+                // Someone else changed the group first: read it again.
+                Err(ServiceError::UnhandledResponseCode { status, .. })
+                    if status.as_u16() == 409 && conflicts < 3 =>
+                {
+                    conflicts += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            removed += 1;
+
+            if is_member {
+                if let Err(error) = self
+                    .send_leave_update(&master_key, group, revision, change)
+                    .await
+                {
+                    warn!(%error, "left the group, but could not tell its members");
+                }
+            }
+        }
+
+        if removed > 0 {
+            self.store.mark_group_left(master_key).await?;
+        }
+        Ok(removed > 0)
+    }
+
+    /// Sends the members of `group_before` the change that removed this account.
+    async fn send_leave_update(
+        &self,
+        master_key: &GroupMasterKeyBytes,
+        group_before: libsignal_service::proto::Group,
+        revision: u32,
+        change: libsignal_service::proto::GroupChange,
+    ) -> Result<(), Error<S::Error>> {
+        let group = decrypt_group(master_key, group_before)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Time went backwards")
+            .as_millis() as u64;
+        let message = DataMessage {
+            timestamp: Some(timestamp),
+            group_v2: Some(GroupContextV2 {
+                master_key: Some(master_key.to_vec()),
+                revision: Some(revision),
+                group_change: Some(change.encode_to_vec()),
+            }),
+            ..Default::default()
+        };
+
+        let sender_certificate = self.sender_certificate().await?;
+        let own_aci = self.state.data.service_ids.aci();
+        let mut recipients = Vec::new();
+        for member in group.members.into_iter().filter(|m| m.aci != own_aci) {
+            let unidentified_access = self
+                .unidentified_access(&member.aci.into(), &sender_certificate)
+                .await?;
+            recipients.push((member.aci.into(), unidentified_access, false));
+        }
+
+        let mut sender = self.new_message_sender().await?;
+        for result in sender
+            .send_message_to_group(recipients, message, timestamp, false)
+            .await
+        {
+            if let Err(error) = result {
+                warn!(%error, "failed to send the leave update to a member");
+            }
+        }
+        Ok(())
     }
 
     /// Sends one message in a group (v2). The `master_key_bytes` is required to have 32 elements.
