@@ -3,7 +3,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeDelta, TimeZone, Utc};
 use futures::{future, AsyncReadExt, Stream, StreamExt};
@@ -27,8 +27,9 @@ use libsignal_service::{
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
-        AttachmentPointer, CallMessage, ContactRecord, DataMessage, EditMessage, GroupContextV2,
-        NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
+        AttachmentPointer, CallMessage, ContactRecord, DataMessage, DecryptionErrorMessage,
+        EditMessage, GroupContextV2, NullMessage, ReceiptMessage, StoryMessage, SyncMessage,
+        Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
@@ -70,6 +71,8 @@ use crate::model::stories::Story;
 use crate::serde::serde_profile_key;
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
 use crate::{model::groups::Group, AvatarBytes, Error, Manager};
+
+use super::resend::{archive_if_current, SentLog};
 use libsignal_service::master_key::StorageServiceKey;
 use libsignal_service::proto::{manifest_record, storage_record};
 use libsignal_service::StorageService;
@@ -98,6 +101,7 @@ pub struct Registered {
     pub(crate) unidentified_sender_certificate: Arc<Mutex<Option<SenderCertificate>>>,
     pub(crate) link_preview_client: OnceLock<reqwest::Client>,
     pub(crate) settings: Arc<RwLock<Settings>>,
+    sent_log: Arc<std::sync::Mutex<SentLog>>,
 
     pub(crate) data: Arc<RegistrationData>,
 }
@@ -118,6 +122,7 @@ impl Registered {
             unidentified_sender_certificate: Default::default(),
             link_preview_client: Default::default(),
             settings: Default::default(),
+            sent_log: Default::default(),
             data: Arc::new(data),
         }
     }
@@ -393,6 +398,91 @@ impl<S: Store> Manager<S, Registered> {
             )
             .await?;
         Ok(())
+    }
+
+    /// A device could not decrypt one of our messages. Archives the session the message used, so
+    /// that a new one is started, and sends the message again if it is still known.
+    async fn answer_retry_request(
+        &self,
+        message_sender: &MessageSender<S::AciStore>,
+        sender: ServiceId,
+        sender_device: DeviceId,
+        request: &DecryptionErrorMessage,
+    ) {
+        if request.device_id != Some(self.state.device_id().into()) {
+            debug!("retry request is for another of our devices");
+            return;
+        }
+        let device = (sender, sender_device);
+        let mut repaired = false;
+        // Only a failure in a pairwise session carries a ratchet key.
+        if let Some(ratchet_key) = &request.ratchet_key {
+            if !self.sent_log().may_repair(device, Instant::now()) {
+                warn!("too many retry requests from one device, ignoring");
+                return;
+            }
+            let address = sender
+                .to_protocol_address(sender_device)
+                .expect("valid device id");
+            let mut store = self.store.aci_protocol_store();
+            match archive_if_current(&mut store, &address, ratchet_key).await {
+                Ok(archived) => repaired = archived,
+                Err(error) => {
+                    warn!(%error, "failed to archive a session for a retry request");
+                    return;
+                }
+            }
+            if repaired {
+                self.sent_log().repaired(device, Instant::now());
+            }
+        }
+
+        let timestamp = request.timestamp.unwrap_or_default();
+        let message = self.sent_log().take(timestamp, device, Instant::now());
+        info!(
+            session_archived = repaired,
+            resending = message.is_some(),
+            "got a retry request"
+        );
+        let (message, timestamp) = match message {
+            Some(message) => (message, timestamp),
+            // Starts the new session at once. Our own devices can't be sent a null message.
+            None if repaired && sender != ServiceId::Aci(self.state.data.service_ids.aci()) => {
+                (NullMessage::generate(&mut rand::rng()).into(), now_millis())
+            }
+            None => return,
+        };
+
+        let manager = self.clone();
+        let mut message_sender = message_sender.clone();
+        tokio::task::spawn_local(async move {
+            let resent = async {
+                let certificate = manager.sender_certificate().await?;
+                let unidentified_access =
+                    manager.unidentified_access(&sender, &certificate).await?;
+                message_sender
+                    .send_message(
+                        &sender,
+                        unidentified_access.as_ref(),
+                        message,
+                        timestamp,
+                        false,
+                        false,
+                    )
+                    .await?;
+                Ok::<_, Error<S::Error>>(())
+            };
+            if let Err(error) = resent.await {
+                warn!(%error, "failed to answer a retry request");
+            }
+        });
+    }
+
+    fn sent_log(&self) -> std::sync::MutexGuard<'_, SentLog> {
+        self.state
+            .sent_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn account_entropy_pool(&self) -> Result<Option<AccountEntropyPool>, Error<S::Error>> {
@@ -764,6 +854,15 @@ impl<S: Store> Manager<S, Registered> {
                                             error = ?e,
                                             "got error decrypting a message"
                                         );
+                                        state
+                                            .manager
+                                            .answer_retry_request(
+                                                &state.message_sender,
+                                                content.metadata.sender,
+                                                content.metadata.sender_device,
+                                                e,
+                                            )
+                                            .await;
                                         ack.ack();
                                         return Some((
                                             Received::DecryptionError(content.metadata.sender),
@@ -1313,6 +1412,8 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
+        self.sent_log()
+            .note(timestamp, [recipient], &content_body, Instant::now());
         sender
             .send_message(
                 &recipient,
@@ -1515,6 +1616,12 @@ impl<S: Store> Manager<S, Registered> {
             ));
         }
 
+        self.sent_log().note(
+            timestamp,
+            recipients.iter().map(|(member, ..)| *member),
+            &content_body,
+            Instant::now(),
+        );
         let online_only = false;
         let results = sender
             .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
