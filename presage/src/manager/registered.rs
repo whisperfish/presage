@@ -409,6 +409,38 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
+    pub async fn send_read_sync(
+        &mut self,
+        messages: impl IntoIterator<Item = (ServiceId, u64)>,
+    ) -> Result<(), Error<S::Error>> {
+        let own: ServiceId = self.registration_data().service_ids.aci().into();
+        let read: Vec<_> = messages
+            .into_iter()
+            .filter(|&(sender, _)| sender != own)
+            .map(|(sender, timestamp)| sync_message::Read {
+                sender_aci: Some(sender.service_id_string()),
+                sender_aci_binary: Some(sender.service_id_binary()),
+                timestamp: Some(timestamp),
+            })
+            .collect();
+
+        if read.is_empty() {
+            return Ok(());
+        }
+
+        let sync = SyncMessage {
+            read,
+            ..SyncMessage::with_padding(&mut rng())
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("Clock may have gone backwards")
+            .as_millis() as u64;
+
+        self.send_message(own, sync, now).await?;
+        Ok(())
+    }
+
     pub async fn submit_recaptcha_challenge(
         &self,
         token: &str,
