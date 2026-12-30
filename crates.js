@@ -1,2 +1,2 @@
-window.ALL_CRATES = ["libsignal_protocol","libsignal_service","presage","zkgroup"];
-//{"start":21,"fragment_lengths":[20,20,10,10]}
+window.ALL_CRATES = [{"c":"libsignal_protocol"},{"c":"libsignal_service"},{"c":"presage"},{"c":"zkgroup"}];
+//{"start":21,"fragment_lengths":[26,26,16,16]}
