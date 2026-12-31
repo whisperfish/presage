@@ -31,12 +31,13 @@ use libsignal_service::{
         NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
     },
     protocol::{
-        Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
-        Username,
+        Aci, DeviceId, IdentityKey, IdentityKeyStore, PublicKey, SenderCertificate, ServiceId,
+        ServiceIdKind, Username,
     },
     provisioning::ProvisioningError,
     push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
     sender::{AttachmentSpec, AttachmentUploadError},
+    session_lock::SessionLock,
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
     utils::TryIntoE164,
@@ -88,9 +89,37 @@ pub enum RegistrationType {
     Secondary,
 }
 
+/// The parts of a [`ServiceCipher`] that don't depend on the store.
+struct ServiceCipherContext {
+    trust_roots: Vec<PublicKey>,
+    aci_address: ProtocolAddress,
+    pni_address: ProtocolAddress,
+    session_lock: SessionLock,
+}
+
+impl ServiceCipherContext {
+    fn new(data: &RegistrationData) -> Self {
+        let configuration: ServiceConfiguration = data.signal_servers.into();
+        let device_id = data.device_id();
+        Self {
+            trust_roots: configuration.unidentified_sender_trust_roots,
+            aci_address: ProtocolAddress::new(
+                data.service_ids.aci().service_id_string(),
+                device_id,
+            ),
+            pni_address: ProtocolAddress::new(
+                data.service_ids.pni().service_id_string(),
+                device_id,
+            ),
+            session_lock: SessionLock::default(),
+        }
+    }
+}
+
 /// Manager state when the client is registered and can send and receive messages from Signal
 #[derive(Clone)]
 pub struct Registered {
+    service_cipher_context: Arc<ServiceCipherContext>,
     pub(crate) identified_push_service: OnceLock<PushService>,
     pub(crate) unidentified_push_service: OnceLock<PushService>,
     pub(crate) identified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Identified>>>>,
@@ -111,6 +140,7 @@ impl fmt::Debug for Registered {
 impl Registered {
     pub(crate) fn with_data(data: RegistrationData) -> Self {
         Self {
+            service_cipher_context: Arc::new(ServiceCipherContext::new(&data)),
             identified_push_service: Default::default(),
             unidentified_push_service: Default::default(),
             identified_websocket: Default::default(),
@@ -131,10 +161,7 @@ impl Registered {
     }
 
     pub fn device_id(&self) -> DeviceId {
-        self.data
-            .device_id
-            .and_then(|d| d.try_into().ok())
-            .unwrap_or(*DEFAULT_DEVICE_ID)
+        self.data.device_id()
     }
 
     pub(crate) fn identified_push_service(&self) -> PushService {
@@ -179,6 +206,12 @@ pub struct RegistrationData {
 }
 
 impl RegistrationData {
+    fn device_id(&self) -> DeviceId {
+        self.device_id
+            .and_then(|d| d.try_into().ok())
+            .unwrap_or(*DEFAULT_DEVICE_ID)
+    }
+
     /// Our own profile key
     pub fn profile_key(&self) -> ProfileKey {
         self.profile_key
@@ -2041,29 +2074,23 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     fn new_service_cipher_aci(&self) -> ServiceCipher<S::AciStore> {
+        let context = &self.state.service_cipher_context;
         ServiceCipher::new(
             self.store.aci_protocol_store(),
-            self.state
-                .service_configuration()
-                .unidentified_sender_trust_roots,
-            ProtocolAddress::new(
-                self.state.data.service_ids.aci().service_id_string(),
-                self.state.device_id(),
-            ),
+            context.trust_roots.clone(),
+            context.aci_address.clone(),
         )
+        .with_session_lock(context.session_lock.clone())
     }
 
     fn new_service_cipher_pni(&self) -> ServiceCipher<S::PniStore> {
+        let context = &self.state.service_cipher_context;
         ServiceCipher::new(
             self.store.pni_protocol_store(),
-            self.state
-                .service_configuration()
-                .unidentified_sender_trust_roots,
-            ProtocolAddress::new(
-                self.state.data.service_ids.pni().service_id_string(),
-                self.state.device_id(),
-            ),
+            context.trust_roots.clone(),
+            context.pni_address.clone(),
         )
+        .with_session_lock(context.session_lock.clone())
     }
 
     /// Returns the title of a thread (contact or group).
