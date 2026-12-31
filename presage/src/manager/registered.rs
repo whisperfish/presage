@@ -1324,7 +1324,8 @@ impl<S: Store> Manager<S, Registered> {
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
 
-        self.restore_thread_timer(&thread, &mut content_body).await;
+        self.restore_thread_timer(&thread, &mut content_body)
+            .await?;
         self.fetch_link_previews(&mut content_body).await;
 
         let sender_certificate = self.sender_certificate().await?;
@@ -1505,7 +1506,8 @@ impl<S: Store> Manager<S, Registered> {
             .expect("Master key bytes to be of size 32.");
         let thread = Thread::Group(master_key_bytes);
 
-        self.restore_thread_timer(&thread, &mut content_body).await;
+        self.restore_thread_timer(&thread, &mut content_body)
+            .await?;
         self.fetch_link_previews(&mut content_body).await;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
@@ -1655,15 +1657,18 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(body))
     }
 
-    async fn restore_thread_timer(&mut self, thread: &Thread, content_body: &mut ContentBody) {
-        let store_expire_timer = self.store.expire_timer(thread).await.unwrap_or_default();
-
+    async fn restore_thread_timer(
+        &mut self,
+        thread: &Thread,
+        content_body: &mut ContentBody,
+    ) -> Result<(), S::Error> {
         if let ContentBody::DataMessage(DataMessage {
             expire_timer: ref mut timer,
             expire_timer_version: ref mut version,
             ..
         }) = content_body
         {
+            let store_expire_timer = self.store.expire_timer(thread).await?;
             if timer.is_none() {
                 *timer = store_expire_timer.and_then(|(t, _)| if t == 0 { None } else { Some(t) });
                 *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default());
@@ -1671,6 +1676,7 @@ impl<S: Store> Manager<S, Registered> {
                 *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default() + 1);
             }
         }
+        Ok(())
     }
 
     /// Clears all sessions established with [recipient](ServiceId).
