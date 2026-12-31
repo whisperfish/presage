@@ -269,6 +269,13 @@ impl<S: Store> Manager<S, Registered> {
         &self.state.data
     }
 
+    /// The lock this manager and its clones take each session step under: a client that
+    /// changes a session in the store itself (archiving one, say) takes a step too, so that
+    /// it doesn't run into a decryption or a send.
+    pub fn session_lock(&self) -> &SessionLock {
+        &self.state.service_cipher_context.session_lock
+    }
+
     /// Returns a clone of a cached push service (with credentials).
     ///
     /// If no service is yet cached, it will create and cache one.
@@ -1715,6 +1722,7 @@ impl<S: Store> Manager<S, Registered> {
     /// Clears all sessions established with [recipient](ServiceId).
     pub async fn clear_sessions(&self, recipient: &ServiceId) -> Result<(), Error<S::Error>> {
         use libsignal_service::session_store::SessionStoreExt;
+        let _step = self.state.service_cipher_context.session_lock.step().await;
         self.store
             .aci_protocol_store()
             .delete_all_sessions(recipient)
@@ -1893,6 +1901,7 @@ impl<S: Store> Manager<S, Registered> {
         trace!(recipient = %recipient.service_id_string(), "resetting session for address");
 
         let mut store = self.store.aci_protocol_store();
+        let step = self.state.service_cipher_context.session_lock.step().await;
 
         // Archive all sessions with all receiver devices.
         // Note that the "get_sub_device_sessions" does not include the main device, therefore add it.
@@ -1914,6 +1923,7 @@ impl<S: Store> Manager<S, Registered> {
                 store.store_session(&address, &session).await?;
             }
         }
+        drop(step);
 
         // TODO: Signal Android also deletes entries in some sender_key_shared table; we don't have such a table yet.
         // Does not seem necessary though.
