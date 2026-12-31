@@ -17,7 +17,10 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{
+        decrypt_group, GroupChange, GroupChanges, GroupOperations, GroupsManager,
+        InMemoryCredentialsCache,
+    },
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
@@ -36,7 +39,7 @@ use libsignal_service::{
     },
     provisioning::ProvisioningError,
     push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
-    sender::{AttachmentSpec, AttachmentUploadError},
+    sender::{AttachmentSpec, AttachmentUploadError, SendMessageResult},
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
     utils::TryIntoE164,
@@ -48,8 +51,8 @@ use libsignal_service::{
     },
     zkgroup::{
         groups::{GroupMasterKey, GroupSecretParams},
-        profiles::ProfileKey,
-        GroupMasterKeyBytes,
+        profiles::{ExpiringProfileKeyCredential, ProfileKey},
+        GroupMasterKeyBytes, ServerPublicParams,
     },
     AccountManager, Profile, ServiceIdExt,
 };
@@ -662,7 +665,72 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(avatar))
     }
 
-    async fn groups_manager(
+    /// Fetch a group membership credential on the existing session.
+    pub async fn group_credential(
+        &self,
+        aci: Aci,
+        key: ProfileKey,
+    ) -> Result<ExpiringProfileKeyCredential, Error<S::Error>> {
+        let config = self.state.service_configuration();
+        Ok(self
+            .identified_websocket(false)
+            .await?
+            .retrieve_expiring_profile_key_credential(
+                &mut rng(),
+                aci,
+                key,
+                &config.zkgroup_server_public_params,
+            )
+            .await?)
+    }
+
+    /// Refresh the cached group if needed, then notify peers and linked devices.
+    /// Peers may include invitees and removed members. Local identities are skipped.
+    pub async fn notify_group_change(
+        &self,
+        context: GroupContextV2,
+        peers: Vec<ServiceId>,
+        timestamp: u64,
+    ) -> Result<(), Error<S::Error>> {
+        let revision = context.revision.ok_or(Error::UnknownGroup)?;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let saved = upsert_group(
+            &self.store,
+            &mut groups_manager,
+            context.master_key(),
+            &revision,
+        )
+        .await?;
+        let notification = prepare_group_change(
+            context,
+            saved.map(|group| group.revision),
+            groups_manager.server_public_params(),
+            &self.state.data.service_ids,
+            peers,
+            timestamp,
+        )
+        .ok_or(Error::UnknownGroup)?;
+        if let Some(key) = notification.left_group {
+            self.store.mark_group_left(key).await?;
+        }
+        let mut sender = self.new_message_sender().await?;
+        let certificate = self.sender_certificate().await?;
+        let mut recipients = Vec::new();
+        for peer in notification.peers {
+            let access = self.unidentified_access(&peer, &certificate).await?;
+            recipients.push((peer, access, false));
+        }
+        let results = sender
+            .send_message_to_group(recipients, notification.message, timestamp, false)
+            .await;
+        if let Some(error) = group_send_error(results) {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Use the registered device’s existing Signal connections for Groups V2.
+    pub async fn groups_manager(
         &self,
     ) -> Result<GroupsManager<InMemoryCredentialsCache>, Error<S::Error>> {
         let service_configuration = self.state.service_configuration();
@@ -1503,6 +1571,9 @@ impl<S: Store> Manager<S, Registered> {
         let master_key_bytes = master_key_bytes
             .try_into()
             .expect("Master key bytes to be of size 32.");
+        if self.store.is_group_left(master_key_bytes).await? {
+            return Err(Error::UnknownGroup);
+        }
         let thread = Thread::Group(master_key_bytes);
 
         self.restore_thread_timer(&thread, &mut content_body).await;
@@ -1552,20 +1623,9 @@ impl<S: Store> Manager<S, Registered> {
             .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
             .await;
 
-        // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
-        results
-            .into_iter()
-            .find(|res| match res {
-                Ok(_) => false,
-                // Ignore any NotFound errors, those mean that e.g. some contact in a group deleted his account.
-                Err(MessageSenderError::NotFound { service_id }) => {
-                    debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
-                    false
-                }
-                // return first error if any
-                Err(_) => true,
-            })
-            .transpose()?;
+        if let Some(error) = group_send_error(results) {
+            return Err(error.into());
+        }
 
         if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
             data_message.body = Some(body);
@@ -2384,6 +2444,81 @@ async fn save_unknown_group<S: Store>(
     Ok(())
 }
 
+fn group_send_error(results: Vec<SendMessageResult>) -> Option<MessageSenderError> {
+    results.into_iter().filter_map(Result::err).find(|error| {
+        if let MessageSenderError::NotFound { service_id } = error {
+            debug!(service_id = %service_id.service_id_string(), "skipping unregistered group recipient");
+            return false;
+        }
+        true
+    })
+}
+
+fn verified_group_change(
+    context: &GroupContextV2,
+    server: &ServerPublicParams,
+) -> Option<GroupChanges> {
+    let change = crate::proto::GroupChange::decode(context.group_change.as_deref()?).ok()?;
+    server
+        .verify_signature(
+            &change.actions,
+            change.server_signature.as_slice().try_into().ok()?,
+        )
+        .ok()?;
+    let key = GroupMasterKey::new(context.master_key().try_into().ok()?);
+    let params = GroupSecretParams::derive_from_master_key(key);
+    let group_id = params.get_group_identifier();
+    let changes = GroupOperations::new(params)
+        .decrypt_group_change(change)
+        .ok()?;
+    (changes.group_id == group_id && changes.version == context.revision?).then_some(changes)
+}
+
+struct GroupChangeNotification {
+    message: DataMessage,
+    peers: Vec<ServiceId>,
+    left_group: Option<GroupMasterKeyBytes>,
+}
+
+fn prepare_group_change(
+    context: GroupContextV2,
+    saved_revision: Option<u32>,
+    server: &ServerPublicParams,
+    local: &ServiceIds,
+    mut peers: Vec<ServiceId>,
+    timestamp: u64,
+) -> Option<GroupChangeNotification> {
+    let revision = context.revision?;
+    let mut left_group = None;
+    if saved_revision.is_none_or(|saved| saved < revision) {
+        // Departing members and withdrawing requesters cannot fetch the new revision.
+        let change = verified_group_change(&context, server)?;
+        if change.editor != local.aci() {
+            return None;
+        }
+        if change.changes.iter().any(|action| {
+            matches!(action, GroupChange::DeleteMember(aci) if *aci == local.aci())
+        }) {
+            left_group = Some(context.master_key().try_into().ok()?);
+        } else if !change.changes.iter().any(|action| {
+            matches!(action, GroupChange::DeleteRequestingMember(aci) if *aci == local.aci())
+        }) {
+            return None;
+        }
+    }
+    peers.retain(|peer| *peer != local.aci() && *peer != local.pni());
+    let message = DataMessage {
+        group_v2: Some(context),
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+    Some(GroupChangeNotification {
+        message,
+        peers,
+        left_group,
+    })
+}
+
 async fn upsert_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
@@ -3095,4 +3230,193 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libsignal_service::{
+        proto,
+        zkgroup::{self, ServerSecretParams},
+    };
+
+    fn local_ids() -> ServiceIds {
+        ServiceIds {
+            aci: Uuid::from_u128(1),
+            pni: Uuid::from_u128(2),
+        }
+    }
+
+    fn context() -> GroupContextV2 {
+        GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(3),
+            group_change: Some(vec![42]),
+        }
+    }
+
+    fn signed_change(
+        server: &ServerSecretParams,
+        editor: Aci,
+        actions: impl FnOnce(&GroupOperations) -> proto::group_change::Actions,
+    ) -> GroupContextV2 {
+        let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([7; 32]));
+        let group_id = params.get_group_identifier().to_vec();
+        let source_user_id = zkgroup::serialize(&params.encrypt_service_id(editor.into()));
+        let operations = GroupOperations::new(params);
+        let actions = proto::group_change::Actions {
+            group_id,
+            source_user_id,
+            version: 3,
+            ..actions(&operations)
+        }
+        .encode_to_vec();
+        let change = proto::GroupChange {
+            server_signature: server.sign([9; 32], &actions).to_vec(),
+            actions,
+            ..Default::default()
+        };
+        GroupContextV2 {
+            group_change: Some(change.encode_to_vec()),
+            ..context()
+        }
+    }
+
+    fn signed_removal(server: &ServerSecretParams, editor: Aci, member: Aci) -> GroupContextV2 {
+        signed_change(server, editor, |ops| proto::group_change::Actions {
+            delete_members: vec![ops.build_remove_member_action(member).unwrap()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn only_the_local_requester_can_withdraw_without_a_current_cache() {
+        let local = local_ids();
+        let peer = Aci::from(Uuid::from_u128(3));
+        let server = ServerSecretParams::generate([8; 32]);
+        let params = server.get_public_params();
+        let withdrawal = |editor, requester| {
+            signed_change(&server, editor, |ops| proto::group_change::Actions {
+                delete_members_pending_admin_approval: vec![ops
+                    .build_remove_requesting_member_action(requester)
+                    .unwrap()],
+                ..Default::default()
+            })
+        };
+        for saved in [None, Some(2)] {
+            let change = withdrawal(local.aci(), local.aci());
+            let notification =
+                prepare_group_change(change.clone(), saved, &params, &local, vec![], 10)
+                    .expect("a requester cannot fetch the new revision");
+            assert_eq!(notification.message.group_v2, Some(change));
+            assert_eq!(notification.left_group, None);
+            for other in [withdrawal(local.aci(), peer), withdrawal(peer, local.aci())] {
+                assert!(prepare_group_change(other, saved, &params, &local, vec![], 10).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn group_change_sends_signed_leave_without_a_current_cache() {
+        let local = local_ids();
+        let peer = ServiceId::Aci(Uuid::from_u128(3).into());
+        let server = ServerSecretParams::generate([8; 32]);
+        let leave = signed_removal(&server, local.aci(), local.aci());
+        for saved in [None, Some(2)] {
+            let notification = prepare_group_change(
+                leave.clone(),
+                saved,
+                &server.get_public_params(),
+                &local,
+                vec![local.aci().into(), peer],
+                10,
+            )
+            .expect("a departing member cannot fetch the new revision");
+            assert_eq!(notification.message.group_v2.as_ref(), Some(&leave));
+            assert_eq!(notification.peers, vec![peer]);
+            assert_eq!(notification.left_group, Some([7; 32]));
+        }
+        let after_rejoin = prepare_group_change(
+            leave,
+            Some(4),
+            &server.get_public_params(),
+            &local,
+            vec![],
+            10,
+        )
+        .unwrap();
+        assert_eq!(after_rejoin.left_group, None);
+    }
+
+    #[test]
+    fn stale_cache_rejects_mismatched_removals() {
+        let local = local_ids();
+        let peer = Aci::from(Uuid::from_u128(3));
+        let server = ServerSecretParams::generate([8; 32]);
+        let other_server = ServerSecretParams::generate([9; 32]);
+        let leave = signed_removal(&server, local.aci(), local.aci());
+        for change in [
+            signed_removal(&server, local.aci(), peer),
+            signed_removal(&server, peer, local.aci()),
+            signed_removal(&other_server, local.aci(), local.aci()),
+            GroupContextV2 {
+                revision: Some(4),
+                ..leave.clone()
+            },
+            GroupContextV2 {
+                master_key: Some(vec![8; 32]),
+                ..leave
+            },
+        ] {
+            assert!(prepare_group_change(
+                change,
+                Some(2),
+                &server.get_public_params(),
+                &local,
+                vec![],
+                10
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn group_send_skips_unregistered_recipients_but_reports_other_errors() {
+        let missing = || MessageSenderError::NotFound {
+            service_id: ServiceId::Aci(Uuid::from_u128(3).into()),
+        };
+        assert!(group_send_error(vec![Err(missing())]).is_none());
+        assert!(matches!(
+            group_send_error(vec![
+                Err(missing()),
+                Err(MessageSenderError::NoMessagesToSend)
+            ]),
+            Some(MessageSenderError::NoMessagesToSend)
+        ));
+    }
+
+    #[test]
+    fn group_change_requires_the_saved_revision() {
+        let server = ServerSecretParams::generate([8; 32]).get_public_params();
+        for saved in [None, Some(2)] {
+            assert!(
+                prepare_group_change(context(), saved, &server, &local_ids(), vec![], 10).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn group_change_excludes_local_identities_and_preserves_signed_change() {
+        let server = ServerSecretParams::generate([8; 32]).get_public_params();
+        let local = local_ids();
+        let peer = ServiceId::Aci(Aci::from(Uuid::from_u128(3)));
+        let invitee = ServiceId::Pni(Uuid::from_u128(4).into());
+        let peers = vec![local.aci().into(), peer, local.pni().into(), invitee];
+        let notification =
+            prepare_group_change(context(), Some(3), &server, &local, peers, 10).unwrap();
+        assert_eq!(notification.peers, vec![peer, invitee]);
+        assert_eq!(notification.message.group_v2, Some(context()));
+        assert_eq!(notification.message.timestamp, Some(10));
+        assert_eq!(notification.left_group, None);
+    }
 }
