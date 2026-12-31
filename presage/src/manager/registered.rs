@@ -99,7 +99,7 @@ struct ServiceCipherContext {
 
 impl ServiceCipherContext {
     fn new(data: &RegistrationData) -> Self {
-        let configuration: ServiceConfiguration = data.signal_servers.into();
+        let configuration = ServiceConfiguration::from(&data.signal_servers);
         let device_id = data.device_id();
         Self {
             trust_roots: configuration.unidentified_sender_trust_roots,
@@ -153,7 +153,7 @@ impl Registered {
     }
 
     fn servers(&self) -> SignalServers {
-        self.data.signal_servers
+        self.data.signal_servers.clone()
     }
 
     fn service_configuration(&self) -> ServiceConfiguration {
@@ -166,9 +166,7 @@ impl Registered {
 
     pub(crate) fn identified_push_service(&self) -> PushService {
         self.identified_push_service
-            .get_or_init(|| {
-                PushService::new(self.servers(), Some(self.credentials()), crate::USER_AGENT)
-            })
+            .get_or_init(|| crate::client::push_service(self.servers(), Some(self.credentials())))
             .clone()
     }
 
@@ -282,7 +280,7 @@ impl<S: Store> Manager<S, Registered> {
     fn unidentified_push_service(&self) -> PushService {
         self.state
             .unidentified_push_service
-            .get_or_init(|| PushService::new(self.state.servers(), None, crate::USER_AGENT))
+            .get_or_init(|| crate::client::push_service(self.state.servers(), None))
             .clone()
     }
 
