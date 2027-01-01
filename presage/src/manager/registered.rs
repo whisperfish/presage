@@ -14,7 +14,7 @@ use libsignal_service::provisioning::ProvisioningSecrets;
 use libsignal_service::{
     attachment_cipher::decrypt_in_place,
     cipher,
-    configuration::{ServiceConfiguration, SignalServers},
+    configuration::{Endpoint, ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
@@ -31,12 +31,13 @@ use libsignal_service::{
         NullMessage, ReceiptMessage, StoryMessage, SyncMessage, Verified,
     },
     protocol::{
-        Aci, DeviceId, IdentityKey, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
-        Username,
+        Aci, DeviceId, IdentityKey, IdentityKeyStore, PublicKey, SenderCertificate, ServiceId,
+        ServiceIdKind, Username,
     },
     provisioning::ProvisioningError,
-    push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
     sender::{AttachmentSpec, AttachmentUploadError},
+    session_lock::SessionLock,
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
     utils::TryIntoE164,
@@ -88,9 +89,37 @@ pub enum RegistrationType {
     Secondary,
 }
 
+/// The parts of a [`ServiceCipher`] that don't depend on the store.
+struct ServiceCipherContext {
+    trust_roots: Vec<PublicKey>,
+    aci_address: ProtocolAddress,
+    pni_address: ProtocolAddress,
+    session_lock: SessionLock,
+}
+
+impl ServiceCipherContext {
+    fn new(data: &RegistrationData) -> Self {
+        let configuration: ServiceConfiguration = data.signal_servers.into();
+        let device_id = data.device_id();
+        Self {
+            trust_roots: configuration.unidentified_sender_trust_roots,
+            aci_address: ProtocolAddress::new(
+                data.service_ids.aci().service_id_string(),
+                device_id,
+            ),
+            pni_address: ProtocolAddress::new(
+                data.service_ids.pni().service_id_string(),
+                device_id,
+            ),
+            session_lock: SessionLock::default(),
+        }
+    }
+}
+
 /// Manager state when the client is registered and can send and receive messages from Signal
 #[derive(Clone)]
 pub struct Registered {
+    service_cipher_context: Arc<ServiceCipherContext>,
     pub(crate) identified_push_service: OnceLock<PushService>,
     pub(crate) unidentified_push_service: OnceLock<PushService>,
     pub(crate) identified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Identified>>>>,
@@ -111,6 +140,7 @@ impl fmt::Debug for Registered {
 impl Registered {
     pub(crate) fn with_data(data: RegistrationData) -> Self {
         Self {
+            service_cipher_context: Arc::new(ServiceCipherContext::new(&data)),
             identified_push_service: Default::default(),
             unidentified_push_service: Default::default(),
             identified_websocket: Default::default(),
@@ -131,10 +161,7 @@ impl Registered {
     }
 
     pub fn device_id(&self) -> DeviceId {
-        self.data
-            .device_id
-            .and_then(|d| d.try_into().ok())
-            .unwrap_or(*DEFAULT_DEVICE_ID)
+        self.data.device_id()
     }
 
     pub(crate) fn identified_push_service(&self) -> PushService {
@@ -179,6 +206,12 @@ pub struct RegistrationData {
 }
 
 impl RegistrationData {
+    fn device_id(&self) -> DeviceId {
+        self.device_id
+            .and_then(|d| d.try_into().ok())
+            .unwrap_or(*DEFAULT_DEVICE_ID)
+    }
+
     /// Our own profile key
     pub fn profile_key(&self) -> ProfileKey {
         self.profile_key
@@ -1338,7 +1371,8 @@ impl<S: Store> Manager<S, Registered> {
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
 
-        self.restore_thread_timer(&thread, &mut content_body).await;
+        self.restore_thread_timer(&thread, &mut content_body)
+            .await?;
         self.fetch_link_previews(&mut content_body).await;
 
         let sender_certificate = self.sender_certificate().await?;
@@ -1519,7 +1553,8 @@ impl<S: Store> Manager<S, Registered> {
             .expect("Master key bytes to be of size 32.");
         let thread = Thread::Group(master_key_bytes);
 
-        self.restore_thread_timer(&thread, &mut content_body).await;
+        self.restore_thread_timer(&thread, &mut content_body)
+            .await?;
         self.fetch_link_previews(&mut content_body).await;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
@@ -1669,15 +1704,18 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(body))
     }
 
-    async fn restore_thread_timer(&mut self, thread: &Thread, content_body: &mut ContentBody) {
-        let store_expire_timer = self.store.expire_timer(thread).await.unwrap_or_default();
-
+    async fn restore_thread_timer(
+        &mut self,
+        thread: &Thread,
+        content_body: &mut ContentBody,
+    ) -> Result<(), S::Error> {
         if let ContentBody::DataMessage(DataMessage {
             expire_timer: ref mut timer,
             expire_timer_version: ref mut version,
             ..
         }) = content_body
         {
+            let store_expire_timer = self.store.expire_timer(thread).await?;
             if timer.is_none() {
                 *timer = store_expire_timer.and_then(|(t, _)| if t == 0 { None } else { Some(t) });
                 *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default());
@@ -1685,6 +1723,7 @@ impl<S: Store> Manager<S, Registered> {
                 *version = Some(store_expire_timer.map(|(_, v)| v).unwrap_or_default() + 1);
             }
         }
+        Ok(())
     }
 
     /// Clears all sessions established with [recipient](ServiceId).
@@ -2049,29 +2088,23 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     fn new_service_cipher_aci(&self) -> ServiceCipher<S::AciStore> {
+        let context = &self.state.service_cipher_context;
         ServiceCipher::new(
             self.store.aci_protocol_store(),
-            self.state
-                .service_configuration()
-                .unidentified_sender_trust_roots,
-            ProtocolAddress::new(
-                self.state.data.service_ids.aci().service_id_string(),
-                self.state.device_id(),
-            ),
+            context.trust_roots.clone(),
+            context.aci_address.clone(),
         )
+        .with_session_lock(context.session_lock.clone())
     }
 
     fn new_service_cipher_pni(&self) -> ServiceCipher<S::PniStore> {
+        let context = &self.state.service_cipher_context;
         ServiceCipher::new(
             self.store.pni_protocol_store(),
-            self.state
-                .service_configuration()
-                .unidentified_sender_trust_roots,
-            ProtocolAddress::new(
-                self.state.data.service_ids.pni().service_id_string(),
-                self.state.device_id(),
-            ),
+            context.trust_roots.clone(),
+            context.pni_address.clone(),
         )
+        .with_session_lock(context.session_lock.clone())
     }
 
     /// Returns the title of a thread (contact or group).
@@ -2200,6 +2233,79 @@ impl<S: Store> Manager<S, Registered> {
             )
             .await?;
         Ok(())
+    }
+
+    /// Waits up to `timeout` for the primary device to upload the history archive; `Ok(None)`
+    /// if it hasn't yet. Keep `timeout` well below the HTTP client's 65 seconds.
+    pub async fn transfer_archive(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<TransferArchive>, Error<S::Error>> {
+        let response = self
+            .identified_push_service()
+            .request(
+                reqwest::Method::GET,
+                Endpoint::service(format!(
+                    "/v1/devices/transfer_archive?timeout={}",
+                    timeout.as_secs().max(1)
+                )),
+                HttpAuthOverride::NoOverride,
+            )?
+            .send()
+            .await
+            .map_err(ServiceError::from)?;
+        match response.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(None),
+            reqwest::StatusCode::OK => {
+                let body = response.bytes().await.map_err(ServiceError::from)?;
+                let archive: TransferArchiveResponse = serde_json::from_slice(&body)?;
+                Ok(Some(archive.into()))
+            }
+            status => Err(ServiceError::UnhandledResponseCode {
+                status,
+                body: response.text().await.unwrap_or_default(),
+            }
+            .into()),
+        }
+    }
+}
+
+/// See [`Manager::transfer_archive`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferArchive {
+    /// Download from `attachments/{key}` on CDN `cdn`.
+    Uploaded { cdn: u32, key: String },
+    /// The user asked to try linking again.
+    RelinkRequested,
+    /// The upload failed and the user chose to continue without history.
+    ContinueWithoutUpload,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TransferArchiveResponse {
+    Uploaded { cdn: u32, key: String },
+    Error { error: TransferArchiveError },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum TransferArchiveError {
+    RelinkRequested,
+    ContinueWithoutUpload,
+}
+
+impl From<TransferArchiveResponse> for TransferArchive {
+    fn from(response: TransferArchiveResponse) -> Self {
+        match response {
+            TransferArchiveResponse::Uploaded { cdn, key } => Self::Uploaded { cdn, key },
+            TransferArchiveResponse::Error {
+                error: TransferArchiveError::RelinkRequested,
+            } => Self::RelinkRequested,
+            TransferArchiveResponse::Error {
+                error: TransferArchiveError::ContinueWithoutUpload,
+            } => Self::ContinueWithoutUpload,
+        }
     }
 }
 
@@ -3109,4 +3215,34 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod transfer_archive_tests {
+    use super::{TransferArchive, TransferArchiveResponse};
+
+    fn parse(json: &str) -> TransferArchive {
+        serde_json::from_str::<TransferArchiveResponse>(json)
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn parses_all_server_responses() {
+        assert_eq!(
+            parse(r#"{"cdn":3,"key":"abc-_123"}"#),
+            TransferArchive::Uploaded {
+                cdn: 3,
+                key: "abc-_123".into()
+            }
+        );
+        assert_eq!(
+            parse(r#"{"error":"RELINK_REQUESTED"}"#),
+            TransferArchive::RelinkRequested
+        );
+        assert_eq!(
+            parse(r#"{"error":"CONTINUE_WITHOUT_UPLOAD"}"#),
+            TransferArchive::ContinueWithoutUpload
+        );
+    }
 }
