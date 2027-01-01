@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use libsignal_service::{prelude::Content, protocol::ServiceId};
 
 #[derive(Debug)]
@@ -12,4 +13,18 @@ pub enum Received {
 
     /// Incoming decrypted message with metadata and content
     Content(Box<Content>),
+}
+
+pub struct MessageId {
+    pub sender: ServiceId,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl From<&Content> for MessageId {
+    fn from(value: &Content) -> Self {
+        Self {
+            sender: value.metadata.sender,
+            timestamp: value.metadata.client_timestamp,
+        }
+    }
 }
