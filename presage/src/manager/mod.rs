@@ -4,6 +4,7 @@ mod confirmation;
 mod linking;
 mod registered;
 mod registration;
+mod resend;
 mod settings;
 
 use std::fmt;
