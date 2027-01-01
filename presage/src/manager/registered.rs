@@ -442,7 +442,7 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
-    pub async fn send_read_sync(
+    pub async fn mark_messages_as_read(
         &mut self,
         messages: impl IntoIterator<Item = (ServiceId, u64)>,
     ) -> Result<(), Error<S::Error>> {
