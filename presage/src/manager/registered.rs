@@ -65,6 +65,7 @@ use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use crate::model::contacts::Contact;
+use crate::model::messages::MessageId;
 use crate::model::previews;
 use crate::model::settings::Settings;
 use crate::model::stories::Story;
@@ -442,18 +443,19 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
-    pub async fn send_read_sync(
+    pub async fn mark_messages_as_read<I: Into<MessageId>>(
         &mut self,
-        messages: impl IntoIterator<Item = (ServiceId, u64)>,
+        messages: impl IntoIterator<Item = I>,
     ) -> Result<(), Error<S::Error>> {
         let own: ServiceId = self.registration_data().service_ids.aci().into();
         let read: Vec<_> = messages
             .into_iter()
-            .filter(|&(sender, _)| sender != own)
-            .map(|(sender, timestamp)| sync_message::Read {
-                sender_aci: Some(sender.service_id_string()),
-                sender_aci_binary: Some(sender.service_id_binary()),
-                timestamp: Some(timestamp),
+            .map(|i| i.into())
+            .filter(|id| id.sender != own)
+            .map(|id| sync_message::Read {
+                sender_aci: Some(id.sender.service_id_string()),
+                sender_aci_binary: Some(id.sender.service_id_binary()),
+                timestamp: Some(id.timestamp.timestamp_millis() as u64),
             })
             .collect();
 
