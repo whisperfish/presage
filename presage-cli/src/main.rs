@@ -722,6 +722,7 @@ async fn run<S: Store>(subcommand: Cmd, store: S) -> anyhow::Result<()> {
                     use_voice_call,
                     captcha: Some(captcha.host_str().unwrap()),
                     force,
+                    session_id: None,
                 },
             )
             .await?;
