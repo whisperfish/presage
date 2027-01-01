@@ -737,6 +737,27 @@ impl<S: Store> Manager<S, Registered> {
     pub async fn receive_messages(
         &mut self,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
+        self.receive_messages_with_long_text(async |manager, pointer| {
+            match manager.get_attachment(pointer).await {
+                Ok(bytes) => {
+                    debug!("downloaded long-text attachment");
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                Err(error) => {
+                    warn!(%error, "failed to download long-text attachment, keeping truncated body");
+                    None
+                }
+            }
+        })
+        .await
+    }
+
+    /// Like [Self::receive_messages], with a custom long-text downloader.
+    /// Returning None keeps the inline message body.
+    pub async fn receive_messages_with_long_text(
+        &mut self,
+        fetch_long_text: impl AsyncFn(&Self, &AttachmentPointer) -> Option<String> + Copy,
+    ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
         let identified_websocket = self.identified_websocket(true).await?;
 
@@ -774,7 +795,7 @@ impl<S: Store> Manager<S, Registered> {
 
         debug!("starting to consume incoming message stream");
 
-        let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
+        let incoming_messages_stream = futures::stream::unfold(init, move |mut state| {
             async move {
                 loop {
                     match state.encrypted_messages.next().await {
@@ -1189,17 +1210,10 @@ impl<S: Store> Manager<S, Registered> {
                                             .iter()
                                             .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
                                         {
-                                            match state.manager.get_attachment(pointer).await {
-                                                Ok(bytes) => {
-                                                    debug!("downloaded long-text attachment");
-                                                    data_message.body = Some(
-                                                        String::from_utf8_lossy(&bytes)
-                                                            .into_owned(),
-                                                    );
-                                                }
-                                                Err(error) => {
-                                                    warn!(%error, "failed to download long-text attachment, keeping truncated body")
-                                                }
+                                            if let Some(text) =
+                                                fetch_long_text(&state.manager, pointer).await
+                                            {
+                                                data_message.body = Some(text);
                                             }
                                         }
                                     }
